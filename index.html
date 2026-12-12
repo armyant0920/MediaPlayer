@@ -60,8 +60,14 @@
   #fileInput { display: none; }
 
   /* ---------- 窗格區 ---------- */
+  #content {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
   main {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     position: relative;
     padding: var(--gap);
@@ -141,9 +147,96 @@
   .pane.error .msg { display: block; }
   .pane { container-type: inline-size; }
   @container (max-width: 300px) {
-    .pane-bar [data-act="loop"], .pane-bar [data-act="replace"], .pane-bar [data-act="speed"] { display: none; }
+    .pane-bar [data-act="loop"], .pane-bar [data-act="replace"], .pane-bar [data-act="speed"], .pane-bar [data-act="max"] { display: none; }
     .pane .msg { font-size: 12px; padding: 8px; }
   }
+
+  /* ---------- 待播清單 ---------- */
+  #queue {
+    flex: none;
+    width: 300px;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    min-height: 0;
+  }
+  #queue[hidden] { display: none; }
+  #queue .q-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  #queue .q-head h2 { font-size: 14px; margin: 0; flex: 1; }
+  #queue .q-head button { padding: 2px 8px; }
+  #queue .q-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  #queue .q-tools button { font-size: 13px; padding: 3px 8px; }
+  #queue .q-tools label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; width: 100%; }
+  #qList {
+    list-style: none;
+    margin: 0;
+    padding: 6px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+  }
+  #qList li {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 4px 4px 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+  }
+  #qList li:hover { background: var(--panel-2); }
+  #qList li.drag-over { border-color: var(--accent); }
+  #qList .n { color: var(--muted); font-size: 12px; min-width: 1.6em; }
+  #qList .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; cursor: grab; }
+  #qList button { padding: 1px 6px; font-size: 12px; }
+  #qList button.del:hover { border-color: var(--danger); color: var(--danger); }
+  #qEmpty { color: var(--muted); font-size: 13px; padding: 16px 12px; text-align: center; }
+  #queue.drop-target { outline: 2px dashed #7fdc8f; outline-offset: -4px; }
+  #queueBtn .badge {
+    display: inline-block;
+    min-width: 1.5em;
+    padding: 0 5px;
+    margin-left: 2px;
+    border-radius: 9px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    text-align: center;
+  }
+  #queueBtn .badge:empty { display: none; }
+  .pane-bar button[data-act="next"].dim { opacity: 0.4; }
+  @media (max-width: 700px) {
+    #content { flex-direction: column; }
+    #queue { width: auto; max-height: 40vh; border-left: none; border-top: 1px solid var(--border); }
+  }
+
+  #toast {
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%);
+    background: #2b3240;
+    border: 1px solid var(--border);
+    padding: 7px 14px;
+    border-radius: 8px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+    z-index: 200;
+  }
+  #toast.show { opacity: 1; }
 
   /* ---------- 空白提示 ---------- */
   #empty {
@@ -208,6 +301,13 @@
     <h1>🎬 多窗格播放器</h1>
     <button class="primary" id="addBtn" title="選擇一個或多個影片檔 (Ctrl+O)">＋ 加入影片</button>
     <input type="file" id="fileInput" accept="video/*,audio/*,.mkv,.mov,.m4v,.webm,.ogv,.mp4" multiple>
+    <label title="選取多個檔案（或拖曳進來）時要怎麼處理">加入方式
+      <select id="addModeSel">
+        <option value="pane">開新窗格</option>
+        <option value="queue">排入待播清單</option>
+      </select>
+    </label>
+    <button id="queueBtn" title="顯示 / 隱藏待播清單 (Q)">📋 待播清單<span class="badge" id="queueCount"></span></button>
     <span class="sep"></span>
     <label>版面
       <select id="layoutSel" title="每列要放幾個窗格">
@@ -233,20 +333,41 @@
     <button id="helpBtn" title="快捷鍵說明 (?)">？</button>
   </header>
 
+  <div id="content">
   <main id="main">
     <div id="grid"></div>
     <div id="empty">
       <div class="big">把影片拖曳到這裡，或按「＋ 加入影片」</div>
-      <div>可以一次選取多個檔案，每個檔案會開成一個獨立窗格同時播放</div>
+      <div>「加入方式」選「每個檔案開一個窗格」：多個影片同時播放</div>
+      <div>選「排入待播清單」：影片依序播放，播完自動換下一個</div>
       <div>按 <kbd>?</kbd> 查看快捷鍵</div>
     </div>
   </main>
+
+  <aside id="queue" hidden>
+    <div class="q-head">
+      <h2>待播清單 <span id="qCountLbl" class="count"></span></h2>
+      <button id="qCloseBtn" title="隱藏 (Q)">✕</button>
+    </div>
+    <div class="q-tools">
+      <button id="qAddBtn" title="選擇影片加入待播清單">＋ 加入影片</button>
+      <button id="qNewPaneBtn" title="多開一個窗格，播放清單中的下一個影片">＋ 開新窗格播放</button>
+      <button id="qClearBtn" title="清空待播清單">清空</button>
+      <label title="窗格播完的影片會放回清單最後面，整份清單不斷循環"><input type="checkbox" id="qRepeatChk"> 循環：播完的影片放回清單尾端</label>
+    </div>
+    <ol id="qList"></ol>
+    <div id="qEmpty">清單是空的。<br>把影片拖到這裡，或按「＋ 加入影片」。<br><br>哪個窗格播完，就由那個窗格接著播清單中的下一個。</div>
+  </aside>
+  </div>
+  <div id="toast"></div>
 
   <div id="help">
     <div class="box">
       <h2>操作說明</h2>
       <table>
-        <tr><td>拖曳檔案到空白處</td><td>新增窗格</td></tr>
+        <tr><td>拖曳檔案到空白處</td><td>依「加入方式」開新窗格或排入待播清單</td></tr>
+        <tr><td>拖曳檔案到待播清單</td><td>加入待播清單</td></tr>
+        <tr><td>待播清單</td><td>哪個窗格播完，就由那個窗格接著播清單中的下一個（開啟「循環」時，播完的影片會放回清單尾端）。窗格開啟「🔁 循環播放」時會一直重播，不會換下一個。</td></tr>
         <tr><td>拖曳檔案到某個窗格</td><td>替換該窗格的影片</td></tr>
         <tr><td>雙擊影片</td><td>在視窗內放大 / 還原</td></tr>
         <tr><td><kbd>Space</kbd> / <kbd>K</kbd></td><td>播放 / 暫停目前窗格</td></tr>
@@ -254,6 +375,8 @@
         <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>目前窗格倒退 / 快轉 5 秒（加 <kbd>Shift</kbd> 為 30 秒）</td></tr>
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>目前窗格減速 / 加速</td></tr>
         <tr><td><kbd>M</kbd></td><td>目前窗格靜音 / 開聲音</td></tr>
+        <tr><td><kbd>N</kbd></td><td>目前窗格直接換播待播清單的下一個</td></tr>
+        <tr><td><kbd>Q</kbd></td><td>顯示 / 隱藏待播清單</td></tr>
         <tr><td><kbd>Z</kbd></td><td>目前窗格在視窗內放大 / 還原</td></tr>
         <tr><td><kbd>F</kbd></td><td>目前窗格全螢幕</td></tr>
         <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>選取第 N 個窗格</td></tr>
@@ -280,12 +403,19 @@
   const soloChk = document.getElementById('soloChk');
   const countLbl = document.getElementById('countLbl');
   const help = document.getElementById('help');
+  const addModeSel = document.getElementById('addModeSel');
+  const queueEl = document.getElementById('queue');
+  const qList = document.getElementById('qList');
+  const qRepeatChk = document.getElementById('qRepeatChk');
 
   const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|ogg|avi|wmv|flv|ts|m2ts|mts|3gp|mpg|mpeg|mp3|m4a|wav|flac|aac|opus)$/i;
   const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 
-  /** @type {{el:HTMLElement, video:HTMLVideoElement, url:string, name:string}[]} */
+  /** @type {{el:HTMLElement, video:HTMLVideoElement, url:string, name:string, file:File}[]} */
   const panes = [];
+  /** 待播清單：所有窗格共用，哪個窗格播完就由它取下一個 @type {{id:number, file:File}[]} */
+  const queue = [];
+  let queueSeq = 0;
   let focused = null;
   let maximized = null;
 
@@ -296,15 +426,27 @@
   };
   layoutSel.value = store.get('layout', 'auto');
   soloChk.checked = store.get('solo', true);
+  addModeSel.value = store.get('addMode', 'pane');
+  qRepeatChk.checked = store.get('qRepeat', false);
+
+  let toastTimer = 0;
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
 
   // ---------- 加入 / 移除窗格 ----------
   function isMediaFile(f) {
     return f.type.startsWith('video/') || f.type.startsWith('audio/') || VIDEO_EXT.test(f.name);
   }
 
-  function addFiles(fileList) {
+  function addFiles(fileList, mode = addModeSel.value) {
     const files = Array.from(fileList).filter(isMediaFile);
     if (!files.length) return;
+    if (mode === 'queue') { enqueue(files); return; }
     const anyAudible = panes.some(p => !p.video.muted);
     files.forEach((f, i) => {
       // 一次只出一個聲音時：若目前沒有任何窗格有聲音，就讓第一個新窗格出聲
@@ -323,6 +465,7 @@
         <span class="idx"></span>
         <span class="name"></span>
         <button data-act="sound" title="聲音開關 (M)"></button>
+        <button data-act="next" title="換播待播清單的下一個 (N)">⏭</button>
         <button data-act="speed" title="播放速度（點擊切換，[ ] 鍵調整）">1x</button>
         <button data-act="loop" title="循環播放">🔁</button>
         <button data-act="replace" title="換一個影片">📂</button>
@@ -347,13 +490,22 @@
     video.addEventListener('ratechange', () => updateBar(pane));
     video.addEventListener('play', () => { if (!video.muted && soloChk.checked) muteOthers(pane); });
     video.addEventListener('loadeddata', () => el.classList.remove('error'));
-    video.addEventListener('error', () => showError(pane));
+    video.addEventListener('error', () => {
+      if (!pane.url) return;
+      showError(pane);
+      // 無法播放的檔案：若清單還有影片，過幾秒自動換下一個
+      const url = pane.url;
+      if (queue.length) setTimeout(() => { if (pane.url === url && panes.includes(pane)) playNext(pane); }, 2500);
+    });
+    // 播完：由這個窗格接著播待播清單的下一個（窗格設為循環播放時不會觸發 ended）
+    video.addEventListener('ended', () => { playNext(pane, { quiet: true }); });
 
     el.querySelector('.pane-bar').addEventListener('click', e => {
       const btn = e.target.closest('button');
       if (!btn) return;
       switch (btn.dataset.act) {
         case 'sound': toggleMute(pane); break;
+        case 'next': playNext(pane); break;
         case 'speed': cycleSpeed(pane, 1, true); break;
         case 'loop': video.loop = !video.loop; store.set('loop', video.loop); updateBar(pane); break;
         case 'replace': pickReplacement(pane); break;
@@ -396,6 +548,7 @@
   function setPaneFile(pane, file) {
     if (pane.url) URL.revokeObjectURL(pane.url);
     pane.url = URL.createObjectURL(file);
+    pane.file = file;
     pane.name = file.name;
     pane.el.classList.remove('error');
     const nameEl = pane.el.querySelector('.name');
@@ -431,6 +584,7 @@
     pane.video.removeAttribute('src');
     pane.video.load();
     URL.revokeObjectURL(pane.url);
+    pane.url = '';
     pane.el.remove();
     panes.splice(i, 1);
     if (maximized === pane) maximized = null;
@@ -476,7 +630,163 @@
     pane.el.querySelector('[data-act="speed"]').textContent = (+v.playbackRate.toFixed(2)) + 'x';
     pane.el.querySelector('[data-act="loop"]').classList.toggle('on', v.loop);
     pane.el.querySelector('[data-act="max"]').classList.toggle('on', maximized === pane);
+    pane.el.querySelector('[data-act="next"]').classList.toggle('dim', !queue.length);
   }
+
+  // ---------- 待播清單 ----------
+  function enqueue(files) {
+    for (const f of files) queue.push({ id: ++queueSeq, file: f });
+    // 沒有任何窗格時，自動開一個窗格開始播放
+    if (!panes.length) {
+      const item = queue.shift();
+      createPane(item.file, false);
+      relayout();
+    } else {
+      // 有已經播完、閒置中的窗格，就讓它直接接著播
+      for (const p of panes) if (p.video.ended && !p.video.loop && queue.length) playNext(p, { quiet: true });
+    }
+    queueEl.hidden = false;
+    store.set('queueOpen', true);
+    relayout();
+    renderQueue();
+    toast(`已加入 ${files.length} 個影片到待播清單`);
+  }
+
+  /** 讓指定窗格播放清單中的下一個影片；清單空了就回傳 false */
+  function playNext(pane, { quiet = false } = {}) {
+    // 循環模式：把目前這個影片放回清單尾端
+    if (qRepeatChk.checked && pane.file) queue.push({ id: ++queueSeq, file: pane.file });
+    const item = queue.shift();
+    if (!item) {
+      if (!quiet) toast('待播清單是空的');
+      renderQueue();
+      return false;
+    }
+    setPaneFile(pane, item.file);
+    renderQueue();
+    return true;
+  }
+
+  function playItemNow(id) {
+    const i = queue.findIndex(q => q.id === id);
+    if (i < 0) return;
+    const [item] = queue.splice(i, 1);
+    const pane = focused || panes[0];
+    if (!pane) {
+      createPane(item.file, false);
+      relayout();
+    } else {
+      if (qRepeatChk.checked && pane.file) queue.push({ id: ++queueSeq, file: pane.file });
+      setPaneFile(pane, item.file);
+    }
+    renderQueue();
+  }
+
+  function newPaneFromQueue() {
+    const item = queue.shift();
+    if (!item) { toast('待播清單是空的'); return; }
+    const anyAudible = panes.some(p => !p.video.muted);
+    setFocus(createPane(item.file, soloChk.checked && anyAudible));
+    relayout();
+    renderQueue();
+  }
+
+  function moveItem(from, to) {
+    if (from === to || from < 0 || to < 0 || from >= queue.length || to >= queue.length) return;
+    const [item] = queue.splice(from, 1);
+    queue.splice(to, 0, item);
+    renderQueue();
+  }
+
+  function renderQueue() {
+    const n = queue.length;
+    document.getElementById('queueCount').textContent = n || '';
+    document.getElementById('qCountLbl').textContent = n ? `（${n}）` : '';
+    document.getElementById('qEmpty').style.display = n ? 'none' : '';
+    qList.innerHTML = '';
+    queue.forEach((q, i) => {
+      const li = document.createElement('li');
+      li.draggable = true;
+      li.dataset.id = q.id;
+      li.innerHTML = `<span class="n">${i + 1}</span><span class="name"></span>
+        <button data-q="play" title="在選取的窗格立刻播放">▶</button>
+        <button data-q="up" title="往上移"${i === 0 ? ' disabled' : ''}>↑</button>
+        <button data-q="down" title="往下移"${i === n - 1 ? ' disabled' : ''}>↓</button>
+        <button data-q="del" class="del" title="從清單移除">✕</button>`;
+      const name = li.querySelector('.name');
+      name.textContent = q.file.name;
+      name.title = q.file.name + '（可拖曳調整順序）';
+      qList.appendChild(li);
+    });
+    panes.forEach(updateBar);
+  }
+
+  qList.addEventListener('click', e => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    const id = +btn.closest('li').dataset.id;
+    const i = queue.findIndex(q => q.id === id);
+    switch (btn.dataset.q) {
+      case 'play': playItemNow(id); break;
+      case 'up': moveItem(i, i - 1); break;
+      case 'down': moveItem(i, i + 1); break;
+      case 'del': queue.splice(i, 1); renderQueue(); break;
+    }
+  });
+  // 拖曳調整清單順序
+  let dragId = null;
+  qList.addEventListener('dragstart', e => {
+    const li = e.target.closest('li');
+    if (!li) return;
+    dragId = +li.dataset.id;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(dragId));
+  });
+  qList.addEventListener('dragover', e => {
+    if (dragId === null) return;
+    e.preventDefault();
+    qList.querySelectorAll('.drag-over').forEach(x => x.classList.remove('drag-over'));
+    const li = e.target.closest('li');
+    if (li) li.classList.add('drag-over');
+  });
+  qList.addEventListener('drop', e => {
+    if (dragId === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const li = e.target.closest('li');
+    const from = queue.findIndex(q => q.id === dragId);
+    const to = li ? queue.findIndex(q => q.id === +li.dataset.id) : queue.length - 1;
+    dragId = null;
+    moveItem(from, to);
+  });
+  qList.addEventListener('dragend', () => {
+    dragId = null;
+    qList.querySelectorAll('.drag-over').forEach(x => x.classList.remove('drag-over'));
+  });
+  // 從外部拖曳影片檔到清單 => 加入清單
+  queueEl.addEventListener('dragover', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    queueEl.classList.add('drop-target');
+  });
+  queueEl.addEventListener('dragleave', e => { if (!queueEl.contains(e.relatedTarget)) queueEl.classList.remove('drop-target'); });
+  queueEl.addEventListener('drop', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    queueEl.classList.remove('drop-target');
+    dragDepth = 0;
+    document.body.classList.remove('dragging');
+    addFiles(e.dataTransfer.files, 'queue');
+  });
+
+  function toggleQueue(show = queueEl.hidden) {
+    queueEl.hidden = !show;
+    store.set('queueOpen', show);
+    relayout();
+  }
+  queueEl.hidden = !store.get('queueOpen', false);
 
   function toggleMax(pane) {
     if (maximized && maximized !== pane) {
@@ -541,8 +851,18 @@
   const playAll = () => panes.forEach(p => p.video.play().catch(() => {}));
   const pauseAll = () => panes.forEach(p => p.video.pause());
 
-  document.getElementById('addBtn').addEventListener('click', () => fileInput.click());
-  fileInput.addEventListener('change', () => { addFiles(fileInput.files); fileInput.value = ''; });
+  let pickMode = null;
+  document.getElementById('addBtn').addEventListener('click', () => { pickMode = null; fileInput.click(); });
+  fileInput.addEventListener('change', () => { addFiles(fileInput.files, pickMode || addModeSel.value); pickMode = null; fileInput.value = ''; });
+  addModeSel.addEventListener('change', () => store.set('addMode', addModeSel.value));
+  qRepeatChk.addEventListener('change', () => store.set('qRepeat', qRepeatChk.checked));
+  document.getElementById('queueBtn').addEventListener('click', () => toggleQueue());
+  document.getElementById('qCloseBtn').addEventListener('click', () => toggleQueue(false));
+  document.getElementById('qAddBtn').addEventListener('click', () => { pickMode = 'queue'; fileInput.click(); });
+  document.getElementById('qNewPaneBtn').addEventListener('click', newPaneFromQueue);
+  document.getElementById('qClearBtn').addEventListener('click', () => {
+    if (queue.length && confirm(`要清空待播清單中的 ${queue.length} 個影片嗎？`)) { queue.length = 0; renderQueue(); }
+  });
   document.getElementById('playAllBtn').addEventListener('click', playAll);
   document.getElementById('pauseAllBtn').addEventListener('click', pauseAll);
   document.getElementById('muteAllBtn').addEventListener('click', () => panes.forEach(p => { p.video.muted = true; }));
@@ -581,13 +901,14 @@
 
   // ---------- 快捷鍵 ----------
   document.addEventListener('keydown', e => {
-    if (e.target.closest && e.target.closest('select, input')) return;
+    if (e.target.closest && e.target.closest('select, input:not([type="checkbox"])')) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
       e.preventDefault(); fileInput.click(); return;
     }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
 
     if (e.key === '?' ) { help.classList.toggle('show'); return; }
+    if (e.key === 'q' || e.key === 'Q') { toggleQueue(); return; }
     if (e.key === 'Escape') {
       if (help.classList.contains('show')) help.classList.remove('show');
       else if (maximized) toggleMax(maximized);
@@ -626,6 +947,7 @@
       case '[': cycleSpeed(p, -1, false); break;
       case ']': cycleSpeed(p, 1, false); break;
       case 'm': case 'M': toggleMute(p); break;
+      case 'n': case 'N': playNext(p); break;
       case 'z': case 'Z': toggleMax(p); break;
       case 'f': case 'F': toggleFullscreen(p); break;
       case 'Delete': removePane(p); break;
@@ -635,6 +957,7 @@
   // 點完按鈕後移除焦點，避免空白鍵再次觸發按鈕
   document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b) b.blur(); });
 
+  renderQueue();
   relayout();
 })();
 </script>
