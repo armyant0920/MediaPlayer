@@ -44,7 +44,10 @@ function newProject() {
     app: 'mlsub-editor',
     version: 1,
     nextId: 1,
-    source: null,
+    mode: 'sequence',          // 'sequence' 前後接續 | 'grid' 多窗格同畫面
+    media: [],                 // { id, name, size, duration, w, h, volume, offset }
+    grid: { layout: 'grid', fit: 'cover', gap: 0.5, bg: '#000000' },
+    canvas: { preset: 'auto' },
     languages: [{ code: 'zh-TW', name: '繁體中文' }],
     display: { primary: 'zh-TW', secondary: '' },
     subtitles: [],
@@ -63,8 +66,11 @@ function newProject() {
 
 let P = newProject();               // 專案資料（會被存檔）
 const S = {                         // 執行期狀態（不存檔）
-  file: null,
-  url: '',
+  files: new Map(),                 // 影片 id → { file, url, el, peaks }
+  layers: [],                       // computeLayers() 的結果
+  out: null,                        // 輸出畫面尺寸 { W, H }
+  selMedia: null,
+  relinkId: null,
   duration: 0,
   sel: null,                        // { kind: 'sub' | 'cmt' | 'cut', id }
   mark: { in: null, out: null },
@@ -77,7 +83,7 @@ const S = {                         // 執行期狀態（不存檔）
   dirty: false,
 };
 
-const video = $('#video');
+const layersEl = $('#layers');
 const overlay = $('#overlay');
 const stage = $('#stage');
 
@@ -140,7 +146,7 @@ function download(blob, name) {
 }
 
 function baseName() {
-  const n = (S.file && S.file.name) || (P.source && P.source.name) || 'project';
+  const n = (P.media[0] && P.media[0].name) || 'project';
   return n.replace(/\.[^.]+$/, '');
 }
 
@@ -247,7 +253,7 @@ function markDirty() {
 }
 
 function autosaveKey() {
-  const src = P.source || (S.file && { name: S.file.name, size: S.file.size });
+  const src = P.media[0];
   return src ? AUTOSAVE_PREFIX + src.name + '|' + src.size : null;
 }
 
@@ -284,6 +290,9 @@ function updateUndoButtons() {
 
 function afterProjectReplaced(resetSel = true) {
   normalizeProject();
+  computeLayers();
+  syncMediaElements();
+  updateEmptyStage();
   if (resetSel || (S.sel && !selectedItem())) S.sel = null;
   renderAll();
 }
@@ -297,13 +306,21 @@ function normalizeProject() {
   P.subtitles = P.subtitles || [];
   P.comments = P.comments || [];
   P.cuts = P.cuts || [];
+  if (!Array.isArray(P.media)) {
+    P.media = P.source ? [{ id: 'm0', name: P.source.name, size: P.source.size, duration: P.source.duration || 0, w: 0, h: 0, volume: 100, offset: 0 }] : [];
+  }
+  delete P.source;
+  P.mode = P.mode === 'grid' ? 'grid' : 'sequence';
+  P.grid = Object.assign({}, d.grid, P.grid);
+  P.canvas = Object.assign({}, d.canvas, P.canvas);
+  for (const m of P.media) { m.volume ??= 100; m.offset ??= 0; }
   P.style = { sub: Object.assign({}, d.style.sub, P.style && P.style.sub), cmt: Object.assign({}, d.style.cmt, P.style && P.style.cmt) };
   for (const c of P.comments) {
     c.x ??= 0.5; c.y ??= 0.2; c.w ??= 0.42; c.size ??= 1; c.theme ??= 'dark';
     c.text ??= {};
   }
   for (const s of P.subtitles) s.text ??= {};
-  const maxId = [...P.subtitles, ...P.comments, ...P.cuts]
+  const maxId = [...P.subtitles, ...P.comments, ...P.cuts, ...P.media]
     .map(x => parseInt(String(x.id).replace(/\D/g, ''), 10) || 0)
     .reduce((a, b) => Math.max(a, b), 0);
   P.nextId = Math.max(P.nextId || 1, maxId + 1);
@@ -512,6 +529,109 @@ function drawComments(ctx, W, H, t, opt, boxes) {
 }
 
 // =====================================================================
+// 素材與合成（多支影片：前後接續 / 多窗格同畫面）
+// =====================================================================
+const GRID_LAYOUTS = [
+  ['grid', '自動格狀'], ['row', '左右並排'], ['col', '上下並排'],
+  ['main', '主畫面＋側邊小畫面'], ['pip', '子母畫面（大畫面＋角落小畫面）'],
+];
+const CANVAS_PRESETS = [
+  ['auto', '自動'], ['1920x1080', '1920×1080 橫式 16:9'], ['1280x720', '1280×720 橫式 16:9'],
+  ['1080x1920', '1080×1920 直式 9:16（Shorts / Reels）'], ['1080x1080', '1080×1080 方形 1:1'],
+];
+const VIDEO_FILE_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)$/i;
+const isVideoFile = f => f.type.startsWith('video/') || VIDEO_FILE_RE.test(f.name);
+
+/** 至少有一支影片已開啟可以播放 */
+const ready = () => P.media.some(m => S.files.has(m.id) && m.duration > 0);
+const missingMedia = () => P.media.filter(m => !S.files.has(m.id));
+
+function outputSize() {
+  const pre = P.canvas.preset;
+  if (pre && pre !== 'auto') {
+    const [w, h] = pre.split('x').map(Number);
+    if (w && h) return { W: w, H: h };
+  }
+  if (P.mode === 'grid') return { W: 1920, H: 1080 };
+  const m = P.media.find(x => x.w && x.h);
+  return m ? { W: m.w, H: m.h } : { W: 1920, H: 1080 };
+}
+
+/** 依版面計算每個窗格的位置（0~1 的比例） */
+function gridRects(n, layout, W, H, gapPct) {
+  const g = Math.round(Math.min(W, H) * gapPct / 100);
+  const rects = [];
+  const cell = (x, y, w, h) => rects.push({ x: x / W, y: y / H, w: Math.max(1, w) / W, h: Math.max(1, h) / H });
+  if (n <= 0) return rects;
+  if (n === 1) { cell(0, 0, W, H); return rects; }
+  switch (layout) {
+    case 'row': {
+      const w = (W - g * (n - 1)) / n;
+      for (let i = 0; i < n; i++) cell(i * (w + g), 0, w, H);
+      break;
+    }
+    case 'col': {
+      const h = (H - g * (n - 1)) / n;
+      for (let i = 0; i < n; i++) cell(0, i * (h + g), W, h);
+      break;
+    }
+    case 'main': {
+      const mw = Math.round((W - g) * 2 / 3);
+      cell(0, 0, mw, H);
+      const k = n - 1, h = (H - g * (k - 1)) / k;
+      for (let i = 0; i < k; i++) cell(mw + g, i * (h + g), W - mw - g, h);
+      break;
+    }
+    case 'pip': {
+      cell(0, 0, W, H);
+      const margin = Math.max(g, Math.round(Math.min(W, H) * 0.03));
+      const pw = Math.round(W * (W >= H ? 0.28 : 0.38)), ph = Math.round(pw * H / W);
+      for (let i = 0; i < n - 1; i++) cell(W - margin - pw, H - margin - ph - i * (ph + margin), pw, ph);
+      break;
+    }
+    default: {
+      // 自動格狀：選擇讓每格（以 16:9 估算）最大的欄數，最後一列置中
+      let cols = 1, best = 0;
+      for (let c = 1; c <= n; c++) {
+        const r = Math.ceil(n / c);
+        const cw = (W - g * (c - 1)) / c, ch = (H - g * (r - 1)) / r;
+        const vw = Math.min(cw, ch * 16 / 9);
+        if (vw > best + 0.5) { best = vw; cols = c; }
+      }
+      const rows = Math.ceil(n / cols);
+      const cw = (W - g * (cols - 1)) / cols, ch = (H - g * (rows - 1)) / rows;
+      for (let i = 0; i < n; i++) {
+        const r = Math.floor(i / cols), c = i % cols;
+        const inRow = r === rows - 1 ? n - cols * (rows - 1) : cols;
+        const off = (cols - inRow) * (cw + g) / 2;
+        cell(off + c * (cw + g), r * (ch + g), cw, ch);
+      }
+    }
+  }
+  return rects;
+}
+
+/** 依目前模式算出每支影片在時間軸上的位置與畫面中的位置 */
+function computeLayers() {
+  const { W, H } = outputSize();
+  S.out = { W, H };
+  const ms = P.media.filter(m => m.duration > 0);
+  const layers = [];
+  if (P.mode === 'grid') {
+    const rects = gridRects(ms.length, P.grid.layout, W, H, P.grid.gap);
+    ms.forEach((m, i) => layers.push({ m, start: Math.max(0, m.offset || 0), dur: m.duration, rect: rects[i], fit: P.grid.fit, hold: true }));
+  } else {
+    let t = 0;
+    for (const m of ms) {
+      layers.push({ m, start: t, dur: m.duration, rect: { x: 0, y: 0, w: 1, h: 1 }, fit: 'contain', hold: false });
+      t += m.duration;
+    }
+  }
+  S.layers = layers;
+  S.duration = layers.reduce((a, L) => Math.max(a, L.start + L.dur), 0);
+}
+
+// =====================================================================
 // 預覽畫面
 // =====================================================================
 let stageRect = { x: 0, y: 0, w: 0, h: 0 };
@@ -519,12 +639,12 @@ let overlayBoxes = [];
 
 function layoutStage() {
   const r = stage.getBoundingClientRect();
-  const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
-  const s = Math.min(r.width / vw, r.height / vh) || 1;
-  const w = Math.max(1, Math.floor(vw * s)), h = Math.max(1, Math.floor(vh * s));
+  const { W, H } = S.out || outputSize();
+  const s = Math.min(r.width / W, r.height / H) || 1;
+  const w = Math.max(1, Math.floor(W * s)), h = Math.max(1, Math.floor(H * s));
   const x = Math.floor((r.width - w) / 2), y = Math.floor((r.height - h) / 2);
   stageRect = { x, y, w, h };
-  for (const el of [video, overlay]) {
+  for (const el of [layersEl, overlay]) {
     el.style.left = x + 'px';
     el.style.top = y + 'px';
     el.style.width = w + 'px';
@@ -536,20 +656,69 @@ function layoutStage() {
   requestRender();
 }
 
+/** 把每支影片的 <video> 放到對應的窗格位置 */
+function syncMediaElements() {
+  layersEl.style.background = P.mode === 'grid' ? P.grid.bg : '#000';
+  const order = [];
+  for (const L of S.layers) {
+    const rt = S.files.get(L.m.id);
+    if (!rt) continue;
+    const r = L.rect;
+    Object.assign(rt.el.style, {
+      left: r.x * 100 + '%', top: r.y * 100 + '%', width: r.w * 100 + '%', height: r.h * 100 + '%',
+      objectFit: L.fit, display: '',
+    });
+    order.push(rt.el);
+  }
+  // 依圖層順序排列（子母畫面時後面的影片在上層）；順序沒變就不要動，移動元素會讓影片暫停
+  const cur = Array.from(layersEl.children).filter(el => order.includes(el));
+  if (cur.some((el, i) => el !== order[i])) order.forEach(el => layersEl.appendChild(el));
+  for (const rt of S.files.values()) {
+    if (!order.includes(rt.el)) { rt.el.pause(); rt.el.style.display = 'none'; }
+  }
+  syncLayers(true);
+}
+
+/** 依播放頭時間讓每支影片播放到正確位置 */
+function syncLayers(force) {
+  const T = player.currentTime;
+  const playing = player._playing;
+  for (const L of S.layers) {
+    const rt = S.files.get(L.m.id);
+    if (!rt) continue;
+    const el = rt.el;
+    const local = T - L.start;
+    const active = local >= 0 && local < L.dur - 0.03;
+    const visible = local >= 0 && (local < L.dur || L.hold);
+    el.style.visibility = visible ? 'visible' : 'hidden';
+    const vol = (L.m.volume ?? 100) / 100;
+    el.muted = vol <= 0;
+    el.volume = clamp(vol, 0, 1);
+    if (active) {
+      if (force || Math.abs(el.currentTime - local) > 0.3) el.currentTime = local;
+      if (playing && el.paused) el.play().catch(() => {});
+      if (!playing && !el.paused) el.pause();
+    } else {
+      if (!el.paused) el.pause();
+      if (force) el.currentTime = local < 0 ? 0 : Math.max(0, L.dur - 0.04);
+    }
+  }
+}
+
 function renderPreview() {
   const ctx = overlay.getContext('2d');
   const dpr = window.devicePixelRatio || 1;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, overlay.width, overlay.height);
-  if (!S.file) { overlayBoxes = []; return; }
+  if (!ready()) { overlayBoxes = []; return; }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  overlayBoxes = renderOverlay(ctx, stageRect.w, stageRect.h, video.currentTime, {
+  overlayBoxes = renderOverlay(ctx, stageRect.w, stageRect.h, player.currentTime, {
     primary: P.display.primary,
     secondary: P.display.secondary,
     subs: true,
     cmts: true,
     editor: true,
-    noFade: video.paused,
+    noFade: player.paused,
     selId: S.sel && S.sel.kind === 'cmt' ? S.sel.id : null,
   });
 }
@@ -563,27 +732,38 @@ function requestRender() {
 
 function frameTick() {
   rafPending = false;
-  const t = video.currentTime;
-  if (!video.paused && $('#skipCutsChk').checked) {
-    for (const [a, b] of mergedCuts()) {
-      if (t >= a && t < b - 0.03) {
-        if (b >= S.duration - 0.05) { video.pause(); video.currentTime = Math.max(0, a - 0.001); }
-        else video.currentTime = b;
-        break;
+  let t = player.currentTime;
+  if (player._playing) {
+    if (t >= S.duration - 0.01) {
+      player.pause();
+      player.currentTime = Math.max(0, S.duration - 0.02);
+      t = player.currentTime;
+    } else if ($('#skipCutsChk').checked) {
+      for (const [a, b] of mergedCuts()) {
+        if (t >= a && t < b - 0.03) {
+          if (b >= S.duration - 0.05) { player.pause(); player.currentTime = Math.max(0, a - 0.02); }
+          else player.currentTime = b;
+          t = player.currentTime;
+          break;
+        }
       }
+    }
+    if (player._playing) {
+      syncLayers(false);
+      player.emit('timeupdate');
     }
   }
   renderPreview();
   updatePlayhead();
   updateNowMarkers();
   $('#timeLbl').textContent = `${fmtTime(t)} / ${fmtTime(S.duration)}`;
-  if (!video.paused) requestRender();
+  if (player._playing) requestRender();
 }
 
 // 在預覽畫面上拖曳註解
 let cmtDrag = null;
 overlay.addEventListener('pointerdown', e => {
-  if (!S.file) return;
+  if (!ready()) return;
   const p = overlayPoint(e);
   const hit = [...overlayBoxes].reverse().find(b => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h);
   if (hit) {
@@ -623,80 +803,167 @@ function overlayPoint(e) {
 }
 
 // =====================================================================
-// 播放控制
+// 播放控制：用一個共同的時鐘帶動所有影片
 // =====================================================================
+const player = {
+  _t: 0,
+  _playing: false,
+  _t0: 0,
+  _w0: 0,
+  _listeners: {},
+  get paused() { return !this._playing; },
+  get currentTime() {
+    if (!this._playing) return this._t;
+    return Math.min(S.duration, this._t0 + (performance.now() - this._w0) / 1000);
+  },
+  set currentTime(v) {
+    v = clamp(Number(v) || 0, 0, S.duration || 0);
+    this._t = v;
+    if (this._playing) { this._t0 = v; this._w0 = performance.now(); }
+    syncLayers(true);
+    this.emit('timeupdate');
+    requestRender();
+  },
+  play() {
+    if (!ready() || this._playing) return Promise.resolve();
+    this._t0 = this._t;
+    this._w0 = performance.now();
+    this._playing = true;
+    syncLayers(true);
+    this.emit('play');
+    return Promise.resolve();
+  },
+  pause() {
+    if (!this._playing) return;
+    this._t = this.currentTime;
+    this._playing = false;
+    syncLayers(true);
+    this.emit('pause');
+  },
+  addEventListener(type, fn) { (this._listeners[type] ||= new Set()).add(fn); },
+  removeEventListener(type, fn) { this._listeners[type]?.delete(fn); },
+  emit(type) { for (const fn of [...(this._listeners[type] || [])]) fn(); },
+};
+
 function togglePlay() {
-  if (!S.file) return;
-  if (video.paused) {
-    if (video.currentTime >= S.duration - 0.05) video.currentTime = 0;
-    video.play().catch(() => {});
-  } else video.pause();
+  if (!ready()) return;
+  if (player.paused) {
+    if (player.currentTime >= S.duration - 0.05) player.currentTime = 0;
+    player.play();
+  } else player.pause();
 }
 
 function seek(t) {
-  if (!S.file) return;
-  video.currentTime = clamp(t, 0, S.duration || 0);
-  requestRender();
+  if (!ready()) return;
+  player.currentTime = clamp(t, 0, S.duration || 0);
 }
 
-video.addEventListener('play', () => { $('#playBtn').textContent = '⏸'; requestRender(); });
-video.addEventListener('pause', () => { $('#playBtn').textContent = '▶'; requestRender(); });
-video.addEventListener('seeked', requestRender);
-video.addEventListener('timeupdate', requestRender);
-video.addEventListener('loadedmetadata', onVideoLoaded);
-video.addEventListener('error', () => {
-  if (!S.file) return;
-  toast('瀏覽器無法播放這個影片格式。建議轉成 MP4 (H.264/AAC) 後再開啟。', true);
-});
+player.addEventListener('play', () => { $('#playBtn').textContent = '⏸'; requestRender(); });
+player.addEventListener('pause', () => { $('#playBtn').textContent = '▶'; requestRender(); });
 
 // =====================================================================
 // 開啟影片 / 專案
 // =====================================================================
-function openVideoFile(file) {
-  if (!file) return;
-  if (S.url) URL.revokeObjectURL(S.url);
-  S.file = file;
-  S.url = URL.createObjectURL(file);
-  S.peaks = null;
-  S.mark = { in: null, out: null };
-  video.src = S.url;
-  $('#stageEmpty').hidden = true;
-  document.title = `${file.name} – 多語字幕編輯器`;
+function loadMediaFile(m, file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const el = document.createElement('video');
+    el.className = 'layer';
+    el.preload = 'auto';
+    el.playsInline = true;
+    el.muted = true;
+    el.style.display = 'none';
+    el.addEventListener('loadedmetadata', () => {
+      const old = S.files.get(m.id);
+      if (old) { old.el.remove(); URL.revokeObjectURL(old.url); }
+      if (m.duration && Math.abs(m.duration - el.duration) > 1) {
+        toast(`注意：「${file.name}」的長度和專案記錄的不同，字幕時間可能對不上。`, true);
+      }
+      Object.assign(m, { name: file.name, size: file.size, duration: el.duration, w: el.videoWidth, h: el.videoHeight });
+      S.files.set(m.id, { file, url, el, peaks: null, peaksMax: 0.01, peaksState: '' });
+      layersEl.appendChild(el);
+      resolve();
+    }, { once: true });
+    el.addEventListener('error', () => { URL.revokeObjectURL(url); reject(new Error('unsupported')); }, { once: true });
+    el.src = url;
+  });
 }
 
-function onVideoLoaded() {
-  S.duration = video.duration || 0;
-  const file = S.file;
-  const src = { name: file.name, size: file.size, duration: S.duration };
-  const hasContent = P.subtitles.length || P.comments.length || P.cuts.length;
-
-  if (P.source && hasContent && (P.source.name !== src.name || Math.abs((P.source.duration || 0) - src.duration) > 1)) {
-    toast(`注意：專案原本對應的影片是「${P.source.name}」，與目前開啟的影片不同。`, true);
-  }
-  if (!hasContent) {
-    // 有上次自動暫存的內容就詢問是否還原
-    const saved = store.get(AUTOSAVE_PREFIX + src.name + '|' + src.size);
-    if (saved) {
-      try {
-        const data = JSON.parse(saved);
-        const p = data.project;
-        const n = (p.subtitles || []).length + (p.comments || []).length;
-        if (n && confirm(`找到這支影片上次的編輯內容（${new Date(data.savedAt).toLocaleString()}，${n} 個字幕 / 註解）。\n要還原嗎？`)) {
-          P = p;
-          normalizeProject();
-          undoStack.length = 0; redoStack.length = 0;
-          lastSnap = JSON.stringify(P);
-        }
-      } catch { /* ignore */ }
+/** 加入影片（也用來重新連結專案中尚未開啟的影片） */
+async function addMediaFiles(fileList, relinkId = null) {
+  const files = Array.from(fileList).filter(isVideoFile);
+  if (!files.length) return;
+  commit();
+  const wasEmpty = !P.media.length && !P.subtitles.length && !P.comments.length;
+  if (wasEmpty && !relinkId) maybeRestoreAutosave(files[0]);
+  const hadMedia = P.media.length;
+  let added = 0;
+  for (const f of files) {
+    let m = relinkId ? P.media.find(x => x.id === relinkId) : null;
+    relinkId = null;
+    if (!m) m = P.media.find(x => !S.files.has(x.id) && x.name === f.name && x.size === f.size)
+      || P.media.find(x => !S.files.has(x.id) && x.name === f.name);
+    const isNew = !m;
+    if (isNew) m = { id: newId('m'), name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, offset: 0 };
+    try {
+      await loadMediaFile(m, f);
+    } catch {
+      toast(`無法開啟「${f.name}」：瀏覽器不支援這個影片格式，建議轉成 MP4 (H.264/AAC)。`, true);
+      continue;
     }
+    if (isNew) { P.media.push(m); added++; }
   }
-  P.source = src;
-  lastSnap = JSON.stringify(P);
-  updateUndoButtons();
-  zoomFit();
+  computeLayers();
+  syncMediaElements();
+  commit();
+  $('#stageEmpty').hidden = ready();
+  updateEmptyStage();
+  document.title = `${baseName()} – 多語字幕編輯器`;
   layoutStage();
+  if (!hadMedia) zoomFit();
   renderAll();
-  computeWaveform(file);
+  queuePeaks();
+  const miss = missingMedia();
+  if (miss.length) toast(`還有 ${miss.length} 支影片尚未開啟：${miss.map(m => m.name).join('、')}`, true);
+  else if (added && P.media.length > 1) {
+    toast(P.mode === 'grid' ? `已加入 ${added} 支影片（多窗格同畫面）` : `已加入 ${added} 支影片，接在時間軸最後面`);
+  }
+}
+
+function maybeRestoreAutosave(file) {
+  const saved = store.get(AUTOSAVE_PREFIX + file.name + '|' + file.size);
+  if (!saved) return;
+  try {
+    const data = JSON.parse(saved);
+    const p = data.project;
+    const n = (p.subtitles || []).length + (p.comments || []).length;
+    if (n && confirm(`找到這支影片上次的編輯內容（${new Date(data.savedAt).toLocaleString()}，${n} 個字幕 / 註解）。\n要還原嗎？`)) {
+      P = p;
+      normalizeProject();
+      undoStack.length = 0; redoStack.length = 0;
+      lastSnap = JSON.stringify(P);
+    }
+  } catch { /* ignore */ }
+}
+
+function updateEmptyStage() {
+  const big = $('#stageEmpty .big');
+  const miss = missingMedia();
+  if (P.media.length && miss.length === P.media.length) big.textContent = `請開啟影片：${miss.map(m => m.name).join('、')}`;
+  else big.textContent = '加入影片開始編輯';
+  $('#stageEmpty').hidden = ready();
+}
+
+/** 開啟專案時，已經開啟的影片檔依檔名與大小自動對應 */
+function relinkLoadedFiles() {
+  const pool = [...S.files.values()];
+  const map = new Map();
+  for (const m of P.media) {
+    const i = pool.findIndex(rt => rt.file.name === m.name && rt.file.size === m.size);
+    if (i >= 0) map.set(m.id, pool.splice(i, 1)[0]);
+  }
+  for (const rt of pool) { rt.el.remove(); URL.revokeObjectURL(rt.url); }
+  S.files = map;
 }
 
 async function openProjectFile(file) {
@@ -704,21 +971,23 @@ async function openProjectFile(file) {
     const data = JSON.parse(await file.text());
     if (!data || data.app !== 'mlsub-editor') throw new Error('這不是本程式的專案檔');
     commit();
+    player.pause();
     if (undoStack.length || JSON.stringify(P) !== JSON.stringify(newProject())) undoStack.push(lastSnap);
-    const curSource = P.source;
     P = data;
-    if (curSource && S.file && (!P.source || P.source.name !== curSource.name)) {
-      toast(`專案對應的影片是「${P.source ? P.source.name : '未知'}」，請確認影片是否正確。`, true);
-    }
+    normalizeProject();
+    relinkLoadedFiles();
     afterProjectReplaced();
     lastSnap = JSON.stringify(P);
     S.dirty = false;
+    S.projectHandle = null;
     $('#saveState').textContent = '已開啟專案';
     updateUndoButtons();
-    if (!S.file) {
-      $('#stageEmpty').querySelector('.big').textContent = `請開啟影片：${P.source ? P.source.name : ''}`;
-      toast('專案已載入，請再開啟對應的影片檔。');
-    }
+    updateEmptyStage();
+    layoutStage();
+    zoomFit();
+    queuePeaks();
+    const miss = missingMedia();
+    if (miss.length) toast(`專案已載入，請用「加入影片」開啟：${miss.map(m => m.name).join('、')}`);
   } catch (err) {
     toast('無法開啟專案：' + err.message, true);
   }
@@ -754,32 +1023,214 @@ async function saveProject() {
 }
 
 // =====================================================================
-// 音量波形（背景計算）
+// 素材面板：模式、影片清單、多窗格版面
 // =====================================================================
-async function computeWaveform(file) {
-  const token = ++S.waveToken;
-  S.waveState = 'none';
-  if (!MB) return drawWave();
-  S.waveState = 'loading';
+function renderMediaPanel() {
+  for (const r of $$('input[name="mode"]')) r.checked = r.value === P.mode;
+  $('#modeHint').textContent = P.mode === 'grid'
+    ? '所有影片同時播放，排成多個窗格合成一支影片。可在時間軸「素材」列拖曳，調整每支影片從什麼時候開始。'
+    : '影片依清單順序一支接一支，剪成一支影片。用 ↑ ↓ 調整順序，用「入點 / 出點 / 剪掉區間」修掉不要的片段。';
+  $('#gridSettings').hidden = P.mode !== 'grid';
+  $('#gridLayout').innerHTML = GRID_LAYOUTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+  $('#gridLayout').value = P.grid.layout;
+  $('#gridFit').value = P.grid.fit;
+  $('#gridGap').value = P.grid.gap;
+  $('#gridGap').nextElementSibling.textContent = P.grid.gap + '%';
+  $('#gridBg').value = P.grid.bg;
+  const { W, H } = outputSize();
+  $('#canvasPreset').innerHTML = CANVAS_PRESETS.map(([v, l]) =>
+    `<option value="${v}">${v === 'auto' ? `自動（${W}×${H}${P.mode === 'grid' ? '' : '，依第一支影片'}）` : l}</option>`).join('');
+  $('#canvasPreset').value = P.canvas.preset;
+
+  const n = P.media.length;
+  $('#mediaList').innerHTML = n ? P.media.map((m, i) => {
+    const L = S.layers.find(x => x.m.id === m.id);
+    const missing = !S.files.has(m.id);
+    const sel = S.selMedia === m.id;
+    return `<div class="media-card${sel ? ' sel' : ''}${missing ? ' missing' : ''}" data-id="${m.id}">
+      <div class="mc-head">
+        <span class="mc-idx">${i + 1}</span>
+        <span class="mc-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
+        <span class="muted mono">${fmtTime(m.duration, false)}</span>
+        <button data-m="up" title="往前移"${i === 0 ? ' disabled' : ''}>↑</button>
+        <button data-m="down" title="往後移"${i === n - 1 ? ' disabled' : ''}>↓</button>
+        <button data-m="del" class="danger" title="從專案移除">✕</button>
+      </div>
+      ${missing ? `<div class="mc-warn">⚠ 尚未開啟這個檔案 <button data-m="relink">開啟檔案</button></div>` : ''}
+      <div class="mc-row"><span class="muted">音量</span>
+        <div class="range"><input type="range" data-m="volume" min="0" max="200" step="5" value="${m.volume ?? 100}"><output>${m.volume ?? 100}%</output></div></div>
+      ${P.mode === 'grid'
+        ? `<div class="mc-row"><span class="muted">開始於</span><input data-m="offset" class="mono" value="${fmtTime(m.offset || 0)}"><button data-m="offsetNow" title="從目前播放頭的位置開始">⤓ 播放頭</button></div>`
+        : (L ? `<div class="mc-row muted">時間軸 ${fmtTime(L.start)} – ${fmtTime(L.start + L.dur)}</div>` : '')}
+    </div>`;
+  }).join('') : '<p class="hint">還沒有影片。按「＋ 加入影片」，可以一次選多支。</p>';
+}
+
+function selectMedia(id) {
+  S.selMedia = id;
+  showTab('media');
+  renderMediaPanel();
+  renderTimeline();
+  const card = document.querySelector(`.media-card[data-id="${id}"]`);
+  if (card) card.scrollIntoView({ block: 'nearest' });
+}
+
+/** 調整順序：前後接續模式下，字幕 / 註解 / 剪輯跟著所屬的影片一起移動 */
+function moveMedia(i, j) {
+  if (j < 0 || j >= P.media.length) return;
+  commit();
+  const before = new Map(S.layers.map(L => [L.m.id, L]));
+  [P.media[i], P.media[j]] = [P.media[j], P.media[i]];
+  computeLayers();
+  if (P.mode === 'sequence') {
+    const after = new Map(S.layers.map(L => [L.m.id, L]));
+    for (const it of [...P.subtitles, ...P.comments, ...P.cuts]) {
+      const L = [...before.values()].find(x => it.start >= x.start - 1e-6 && it.start < x.start + x.dur);
+      if (!L || !after.has(L.m.id)) continue;
+      const d = after.get(L.m.id).start - L.start;
+      it.start += d;
+      it.end += d;
+    }
+    sortItems();
+  }
+  afterMediaChange();
+}
+
+function removeMedia(id) {
+  const m = P.media.find(x => x.id === id);
+  if (!m) return;
+  const L = S.layers.find(x => x.m.id === id);
+  commit();
+  if (P.mode === 'sequence' && L) {
+    const a = L.start, b = L.start + L.dur;
+    const all = [...P.subtitles, ...P.comments, ...P.cuts];
+    const inside = all.filter(it => it.start >= a - 1e-6 && it.start < b);
+    const nText = inside.filter(it => it.text).length;
+    if (!confirm(`要從專案移除「${m.name}」嗎？` + (nText ? `\n這支影片範圍內的 ${nText} 個字幕 / 註解也會一起刪除。` : '') + '\n（可以用「復原」找回）')) return;
+    const keep = it => !(it.start >= a - 1e-6 && it.start < b);
+    P.subtitles = P.subtitles.filter(keep);
+    P.comments = P.comments.filter(keep);
+    P.cuts = P.cuts.filter(keep);
+    for (const it of [...P.subtitles, ...P.comments, ...P.cuts]) {
+      if (it.start >= b) { it.start -= b - a; it.end -= b - a; }
+      else if (it.end > a) it.end = Math.max(it.start + MIN_LEN, it.end - Math.min(it.end, b) + a);
+    }
+  } else if (!confirm(`要從專案移除「${m.name}」嗎？（可以用「復原」找回）`)) return;
+  P.media.splice(P.media.indexOf(m), 1);
+  if (S.selMedia === id) S.selMedia = null;
+  afterMediaChange();
+}
+
+function setMode(mode) {
+  if (mode === P.mode) return;
+  if ((P.subtitles.length || P.comments.length || P.cuts.length) &&
+    !confirm('切換模式後時間軸會重新排列，已經加上的字幕、註解與剪輯「不會」自動調整時間。確定要切換嗎？')) {
+    renderMediaPanel();
+    return;
+  }
+  commit();
+  P.mode = mode;
+  afterMediaChange();
+  zoomFit();
+}
+
+function afterMediaChange() {
+  computeLayers();
+  syncMediaElements();
+  commit();
+  layoutStage();
+  renderAll();
+  if (player.currentTime > S.duration) player.currentTime = S.duration;
+}
+
+$('#mediaList').addEventListener('click', e => {
+  const card = e.target.closest('.media-card');
+  if (!card) return;
+  const id = card.dataset.id;
+  const i = P.media.findIndex(m => m.id === id);
+  const b = e.target.closest('button[data-m]');
+  if (!b) { if (S.selMedia !== id) selectMedia(id); return; }
+  switch (b.dataset.m) {
+    case 'up': moveMedia(i, i - 1); break;
+    case 'down': moveMedia(i, i + 1); break;
+    case 'del': removeMedia(id); break;
+    case 'relink': S.relinkId = id; $('#videoInput').multiple = false; $('#videoInput').click(); break;
+    case 'offsetNow':
+      P.media[i].offset = Math.round(player.currentTime * 1000) / 1000;
+      afterMediaChange();
+      break;
+  }
+});
+$('#mediaList').addEventListener('input', e => {
+  const card = e.target.closest('.media-card');
+  const m = card && P.media.find(x => x.id === card.dataset.id);
+  if (!m || e.target.dataset.m !== 'volume') return;
+  m.volume = parseInt(e.target.value, 10);
+  e.target.nextElementSibling.textContent = m.volume + '%';
+  syncLayers(false);
+  drawWave();
+  commitSoon();
+});
+$('#mediaList').addEventListener('change', e => {
+  const card = e.target.closest('.media-card');
+  const m = card && P.media.find(x => x.id === card.dataset.id);
+  if (!m || e.target.dataset.m !== 'offset') return;
+  const t = parseTime(e.target.value);
+  if (!Number.isFinite(t) || t < 0) { e.target.value = fmtTime(m.offset || 0); return toast('時間格式例如 00:05.000', true); }
+  m.offset = t;
+  afterMediaChange();
+});
+for (const r of $$('input[name="mode"]')) r.addEventListener('change', () => setMode(r.value));
+$('#gridLayout').addEventListener('change', e => { P.grid.layout = e.target.value; afterMediaChange(); });
+$('#gridFit').addEventListener('change', e => { P.grid.fit = e.target.value; afterMediaChange(); });
+$('#gridGap').addEventListener('input', e => {
+  P.grid.gap = parseFloat(e.target.value);
+  e.target.nextElementSibling.textContent = P.grid.gap + '%';
+  computeLayers(); syncMediaElements(); requestRender(); commitSoon();
+});
+$('#gridBg').addEventListener('input', e => { P.grid.bg = e.target.value; syncMediaElements(); commitSoon(); });
+$('#canvasPreset').addEventListener('change', e => { P.canvas.preset = e.target.value; afterMediaChange(); });
+$('#addMediaBtn').addEventListener('click', () => $('#videoInput').click());
+
+// =====================================================================
+// 音量波形（背景計算，每支影片各算一次，畫的時候依時間軸位置合成）
+// =====================================================================
+const WAVE_RATE = 100;
+let peaksBusy = false;
+
+async function queuePeaks() {
+  if (peaksBusy || !MB) return;
+  peaksBusy = true;
+  try {
+    for (;;) {
+      const entry = [...S.files.entries()].find(([, rt]) => !rt.peaksState);
+      if (!entry) break;
+      await computeMediaPeaks(entry[1]);
+    }
+  } finally {
+    peaksBusy = false;
+    drawWave();
+  }
+}
+
+async function computeMediaPeaks(rt) {
+  rt.peaksState = 'loading';
   drawWave();
   try {
-    const input = new MB.Input({ source: new MB.BlobSource(file), formats: MB.ALL_FORMATS });
+    const input = new MB.Input({ source: new MB.BlobSource(rt.file), formats: MB.ALL_FORMATS });
     const track = await input.getPrimaryAudioTrack();
-    if (!track || !(await track.canDecode())) { S.waveState = 'none'; return drawWave(); }
-    const RATE = 100;
-    const peaks = new Float32Array(Math.ceil((S.duration || 1) * RATE) + 1);
-    S.peaks = peaks;
-    S.peaksMax = 0.01;
+    if (!track || !(await track.canDecode())) { rt.peaksState = 'none'; return; }
+    const peaks = new Float32Array(Math.ceil((rt.el.duration || 1) * WAVE_RATE) + 1);
+    rt.peaks = peaks;
     const sink = new MB.AudioSampleSink(track);
     let buf = new Float32Array(0);
     let lastDraw = performance.now();
     for await (const s of sink.samples()) {
-      if (token !== S.waveToken) { s.close(); return; }
       const n = s.numberOfFrames;
       if (buf.length < n) buf = new Float32Array(n);
       s.copyTo(buf, { planeIndex: 0, format: 'f32-planar', frameCount: n });
-      const k = RATE / s.sampleRate;
-      const base = s.timestamp * RATE;
+      const k = WAVE_RATE / s.sampleRate;
+      const base = s.timestamp * WAVE_RATE;
       for (let i = 0; i < n; i += 2) {
         const idx = Math.floor(base + i * k);
         const v = Math.abs(buf[i]);
@@ -788,27 +1239,24 @@ async function computeWaveform(file) {
       s.close();
       if (performance.now() - lastDraw > 400) {
         lastDraw = performance.now();
-        updatePeakMax();
+        rt.peaksMax = percentileMax(peaks);
         drawWave();
       }
     }
-    S.waveState = 'ready';
-    updatePeakMax();
-    drawWave();
+    rt.peaksMax = percentileMax(peaks);
+    rt.peaksState = 'ready';
   } catch (err) {
     console.warn('waveform failed', err);
-    if (token === S.waveToken && !S.peaks) { S.waveState = 'none'; drawWave(); }
+    rt.peaksState = 'none';
   }
 }
 
-function updatePeakMax() {
-  const p = S.peaks;
-  if (!p) return;
-  // 用 99.5 百分位當作最大值，避免單一爆音把整體壓扁
+/** 用 99.5 百分位當作最大值，避免單一爆音把整體壓扁 */
+function percentileMax(p) {
   const sample = [];
   for (let i = 0; i < p.length; i += Math.max(1, Math.floor(p.length / 4000))) sample.push(p[i]);
   sample.sort((a, b) => a - b);
-  S.peaksMax = Math.max(0.01, sample[Math.floor(sample.length * 0.995)] || 0.01);
+  return Math.max(0.01, sample[Math.floor(sample.length * 0.995)] || 0.01);
 }
 
 // =====================================================================
@@ -867,6 +1315,21 @@ function renderTimeline() {
     row.innerHTML = html;
   }
   $('#tlLabels .lbl[data-row="wave"]').style.height = $('#rowWave').offsetHeight + 'px';
+
+  // 素材列：前後接續時排成一列，多窗格時每支影片一列
+  {
+    const row = $('#rowMedia');
+    const grid = P.mode === 'grid';
+    const h = (grid ? Math.max(1, S.layers.length) : 1) * LANE_H + 4;
+    row.style.height = h + 'px';
+    $('#tlLabels .lbl[data-row="media"]').style.height = h + 'px';
+    row.innerHTML = S.layers.map((L, i) => {
+      const missing = !S.files.has(L.m.id);
+      const cls = (missing ? ' missing' : '') + (S.selMedia === L.m.id ? ' sel' : '') + (i % 2 ? ' alt' : '') + (grid ? ' movable' : '');
+      const tip = `${L.m.name}\n${fmtTime(L.start)} → ${fmtTime(L.start + L.dur)}` + (grid ? '\n拖曳可調整開始時間' : '') + (missing ? '\n⚠ 尚未開啟這個檔案' : '');
+      return `<div class="blk media${cls}" data-kind="media" data-id="${L.m.id}" style="left:${timeToX(L.start)}px;width:${Math.max(3, timeToX(L.dur))}px;top:${2 + (grid ? i : 0) * LANE_H}px" title="${escapeHtml(tip)}">${missing ? '⚠ ' : ''}${i + 1}. ${escapeHtml(L.m.name)}</div>`;
+    }).join('');
+  }
 
   // 剪掉區段的灰色遮罩
   $('#tlShades').innerHTML = mergedCuts()
@@ -933,35 +1396,44 @@ function drawRuler() {
 
 function drawWave() {
   const { ctx, w, h } = sizeStickyCanvas(waveCanvas, 40);
-  const p = S.peaks;
-  if (!p) {
+  const items = S.layers.map(L => ({ L, rt: S.files.get(L.m.id) })).filter(x => x.rt && x.rt.peaks);
+  if (!items.length) {
     ctx.fillStyle = '#4a5163';
     ctx.font = '12px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
-    if (S.waveState === 'loading') ctx.fillText('（分析聲音中…）', 8, h / 2);
-    else if (S.waveState === 'none' && S.file) ctx.fillText('（沒有聲音軌或無法分析）', 8, h / 2);
+    const states = [...S.files.values()].map(rt => rt.peaksState);
+    if (states.some(x => x === 'loading' || !x)) { if (ready()) ctx.fillText('（分析聲音中…）', 8, h / 2); }
+    else if (ready()) ctx.fillText('（沒有聲音軌或無法分析）', 8, h / 2);
     return;
   }
+  const gmax = Math.max(...items.map(x => x.rt.peaksMax));
   const sl = tlScroll.scrollLeft;
-  const RATE = 100;
   ctx.fillStyle = '#5b8def';
   const mid = h / 2;
   for (let x = 0; x < w; x++) {
-    const a = Math.floor(xToTime(sl + x) * RATE);
-    const b = Math.max(a + 1, Math.floor(xToTime(sl + x + 1) * RATE));
-    if (a >= p.length) break;
+    const t0 = xToTime(sl + x), t1 = xToTime(sl + x + 1);
+    if (t0 > S.duration) break;
     let m = 0;
-    for (let i = a; i < b && i < p.length; i++) if (p[i] > m) m = p[i];
-    const v = Math.min(1, Math.sqrt(m / S.peaksMax)) * (mid - 2);
+    for (const { L, rt } of items) {
+      const vol = (L.m.volume ?? 100) / 100;
+      if (!vol) continue;
+      const p = rt.peaks;
+      let a = Math.floor((t0 - L.start) * WAVE_RATE);
+      let b = Math.max(a + 1, Math.floor((t1 - L.start) * WAVE_RATE));
+      if (b <= 0 || a >= p.length) continue;
+      a = Math.max(0, a); b = Math.min(p.length, b);
+      for (let i = a; i < b; i++) { const v = p[i] * vol; if (v > m) m = v; }
+    }
+    const v = Math.min(1, Math.sqrt(m / gmax)) * (mid - 2);
     if (v > 0.3) ctx.fillRect(x, mid - v, 1, v * 2);
   }
 }
 
 function updatePlayhead() {
-  const x = timeToX(video.currentTime || 0);
+  const x = timeToX(player.currentTime || 0);
   $('#tlPlayhead').style.left = x + 'px';
   // 播放時讓播放頭保持在畫面中
-  if (!video.paused) {
+  if (!player.paused) {
     const sl = tlScroll.scrollLeft, w = tlScroll.clientWidth;
     if (x > sl + w - 40 || x < sl) tlScroll.scrollLeft = x - 60;
   }
@@ -970,7 +1442,7 @@ function updatePlayhead() {
 function setZoom(z, anchorTime) {
   z = clamp(z, 1, 600);
   if (z === S.zoom) return;
-  const at = anchorTime ?? video.currentTime;
+  const at = anchorTime ?? player.currentTime;
   // 讓錨點時間在畫面上的位置保持不動
   const screenX = clamp(timeToX(at) - tlScroll.scrollLeft, 0, tlScroll.clientWidth);
   S.zoom = z;
@@ -999,10 +1471,24 @@ tlScroll.addEventListener('wheel', e => {
 // 時間軸上的拖曳：點空白處跳轉，拖曳方塊移動，拖曳方塊邊緣調整長度
 let tlDrag = null;
 tlInner.addEventListener('pointerdown', e => {
-  if (!S.file || e.button !== 0) return;
+  if (!ready() || e.button !== 0) return;
   const r = tlInner.getBoundingClientRect();
   const x = e.clientX - r.left;
   const blk = e.target.closest('.blk');
+  if (blk && blk.dataset.kind === 'media') {
+    const m = P.media.find(v => v.id === blk.dataset.id);
+    if (!m) return;
+    if (P.mode === 'grid') {
+      tlDrag = { mode: 'media', id: m.id, x0: x, o0: m.offset || 0, moved: false };
+    } else {
+      tlDrag = { mode: 'seek' };
+      seek(xToTime(x));
+    }
+    selectMedia(m.id);
+    tlInner.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    return;
+  }
   if (blk) {
     const kind = blk.dataset.kind, id = blk.dataset.id;
     const it = findItem(kind, id);
@@ -1024,7 +1510,7 @@ tlInner.addEventListener('pointermove', e => {
   const x = e.clientX - r.left;
   if (!tlDrag) {
     const blk = e.target.closest('.blk');
-    if (blk) {
+    if (blk && blk.dataset.kind !== 'media') {
       const br = blk.getBoundingClientRect();
       const edge = Math.min(8, br.width / 4);
       blk.style.cursor = (e.clientX - br.left < edge || br.right - e.clientX < edge) ? 'ew-resize' : 'grab';
@@ -1032,12 +1518,26 @@ tlInner.addEventListener('pointermove', e => {
     return;
   }
   if (tlDrag.mode === 'seek') { seek(xToTime(x)); return; }
+  if (tlDrag.mode === 'media') {
+    const m = P.media.find(v => v.id === tlDrag.id);
+    if (!m || (Math.abs(x - tlDrag.x0) < 2 && !tlDrag.moved)) return;
+    tlDrag.moved = true;
+    let o = Math.max(0, tlDrag.o0 + xToTime(x - tlDrag.x0));
+    if (Math.abs(timeToX(o) - timeToX(player.currentTime)) < 6) o = player.currentTime;
+    if (timeToX(o) < 6) o = 0;
+    m.offset = Math.round(o * 1000) / 1000;
+    computeLayers();
+    renderTimeline();
+    syncLayers(true);
+    requestRender();
+    return;
+  }
   const it = findItem(tlDrag.kind, tlDrag.id);
   if (!it) return;
   let dt = xToTime(x - tlDrag.x0);
   if (Math.abs(x - tlDrag.x0) < 2 && !tlDrag.moved) return;
   tlDrag.moved = true;
-  const snap = t => (Math.abs(timeToX(t) - timeToX(video.currentTime)) < 6 ? video.currentTime : t);
+  const snap = t => (Math.abs(timeToX(t) - timeToX(player.currentTime)) < 6 ? player.currentTime : t);
   const len = tlDrag.e0 - tlDrag.s0;
   if (tlDrag.mode === 'm') {
     let s = clamp(tlDrag.s0 + dt, 0, Math.max(0, S.duration - len));
@@ -1054,7 +1554,9 @@ tlInner.addEventListener('pointermove', e => {
   requestRender();
 });
 tlInner.addEventListener('pointerup', () => {
-  if (tlDrag && tlDrag.moved) {
+  if (tlDrag && tlDrag.mode === 'media') {
+    if (tlDrag.moved) afterMediaChange();
+  } else if (tlDrag && tlDrag.moved) {
     sortItems();
     commit();
     renderAll();
@@ -1062,7 +1564,7 @@ tlInner.addEventListener('pointerup', () => {
   tlDrag = null;
 });
 tlInner.addEventListener('dblclick', e => {
-  if (!S.file || e.target.closest('.blk')) return;
+  if (!ready() || e.target.closest('.blk')) return;
   const r = tlInner.getBoundingClientRect();
   const t = xToTime(e.clientX - r.left);
   const row = e.target.closest('.row');
@@ -1078,7 +1580,7 @@ function select(kind, id, { seek: doSeek = true, focus = false } = {}) {
   const changed = !S.sel || S.sel.kind !== kind || S.sel.id !== id;
   S.sel = kind ? { kind, id } : null;
   const it = selectedItem();
-  if (it && doSeek && (video.currentTime < it.start || video.currentTime >= it.end)) seek(it.start + 0.001);
+  if (it && doSeek && (player.currentTime < it.start || player.currentTime >= it.end)) seek(it.start + 0.001);
   if (kind === 'sub' || kind === 'cmt') showTab(kind);
   if (changed) renderEditor();
   renderLists();
@@ -1103,8 +1605,8 @@ function scrollListToSelection() {
 // =====================================================================
 // 新增 / 刪除 / 調整
 // =====================================================================
-function addSubtitle(at = video.currentTime, { focus = true } = {}) {
-  if (!S.file) return toast('請先開啟影片');
+function addSubtitle(at = player.currentTime, { focus = true } = {}) {
+  if (!ready()) return toast('請先開啟影片');
   commit();
   const next = P.subtitles.find(s => s.start > at + 0.05);
   let end = Math.min(at + DEFAULT_SUB_LEN, S.duration);
@@ -1118,8 +1620,8 @@ function addSubtitle(at = video.currentTime, { focus = true } = {}) {
   return sub;
 }
 
-function addComment(at = video.currentTime) {
-  if (!S.file) return toast('請先開啟影片');
+function addComment(at = player.currentTime) {
+  if (!ready()) return toast('請先開啟影片');
   commit();
   const last = P.comments[P.comments.length - 1];
   const c = {
@@ -1153,7 +1655,7 @@ function deleteSelected() {
 function setSelectedEdge(which) {
   const it = selectedItem();
   if (!it) return toast('請先選取一個字幕或註解');
-  const t = video.currentTime;
+  const t = player.currentTime;
   if (which === 'start') {
     it.start = clamp(t, 0, S.duration);
     if (it.end - it.start < MIN_LEN) it.end = Math.min(S.duration, it.start + Math.max(MIN_LEN, DEFAULT_SUB_LEN));
@@ -1172,7 +1674,7 @@ function setSelectedEdge(which) {
 function gotoCue(dir) {
   const list = P.subtitles;
   if (!list.length) return;
-  const t = video.currentTime;
+  const t = player.currentTime;
   let target;
   if (dir > 0) target = list.find(s => s.start > t + 0.01);
   else target = [...list].reverse().find(s => s.start < t - 0.3) || list[0];
@@ -1180,13 +1682,13 @@ function gotoCue(dir) {
 }
 
 function setMark(which) {
-  if (!S.file) return;
-  S.mark[which] = video.currentTime;
+  if (!ready()) return;
+  S.mark[which] = player.currentTime;
   if (S.mark.in != null && S.mark.out != null && S.mark.in > S.mark.out) {
     [S.mark.in, S.mark.out] = [S.mark.out, S.mark.in];
   }
   renderMark();
-  toast(`${which === 'in' ? '入點' : '出點'}：${fmtTime(video.currentTime)}`);
+  toast(`${which === 'in' ? '入點' : '出點'}：${fmtTime(player.currentTime)}`);
 }
 
 function markRange() {
@@ -1236,7 +1738,7 @@ function showTab(name) {
 function renderEditor() {
   const it = selectedItem();
   const kind = S.sel && S.sel.kind;
-  const empty = what => `<p class="hint empty-hint">${S.file ? `點選下方清單或時間軸上的${what}來編輯，或按「＋」新增。` : '請先開啟影片。'}</p>`;
+  const empty = what => `<p class="hint empty-hint">${ready() ? `點選下方清單或時間軸上的${what}來編輯，或按「＋」新增。` : '請先開啟影片。'}</p>`;
   $('#subEditor').innerHTML = kind === 'sub' && it ? editorHtml('sub', it) : empty('字幕');
   $('#cmtEditor').innerHTML = kind === 'cmt' && it ? editorHtml('cmt', it) : empty('註解');
   if (kind === 'cut' && it) {
@@ -1363,12 +1865,12 @@ function stepSubtitle(dir, lang, createIfLast = false) {
   const i = P.subtitles.indexOf(cur);
   const target = P.subtitles[i + dir];
   if (target) {
-    select('sub', target.id, { seek: video.paused });
+    select('sub', target.id, { seek: player.paused });
   } else if (dir > 0 && createIfLast && cur && (!lang || lang === P.languages[0].code)) {
-    const at = Math.max(cur.end, video.currentTime);
+    const at = Math.max(cur.end, player.currentTime);
     if (at >= S.duration - MIN_LEN) return toast('已經到影片結尾');
     addSubtitle(at, { focus: false });
-    if (video.paused) seek(at + 0.001);
+    if (player.paused) seek(at + 0.001);
   } else {
     return;
   }
@@ -1378,16 +1880,16 @@ function stepSubtitle(dir, lang, createIfLast = false) {
 let rangeStopper = null;
 function playRange(a, b) {
   seek(a + 0.001);
-  video.play().catch(() => {});
-  if (rangeStopper) video.removeEventListener('timeupdate', rangeStopper);
+  player.play().catch(() => {});
+  if (rangeStopper) player.removeEventListener('timeupdate', rangeStopper);
   rangeStopper = () => {
-    if (video.currentTime >= b || video.paused) {
-      if (video.currentTime >= b) video.pause();
-      video.removeEventListener('timeupdate', rangeStopper);
+    if (player.currentTime >= b || player.paused) {
+      if (player.currentTime >= b) player.pause();
+      player.removeEventListener('timeupdate', rangeStopper);
       rangeStopper = null;
     }
   };
-  video.addEventListener('timeupdate', rangeStopper);
+  player.addEventListener('timeupdate', rangeStopper);
 }
 
 function listItemHtml(kind, it, i) {
@@ -1425,7 +1927,7 @@ function updateListItemText(it) {
 
 let lastNowKey = '';
 function updateNowMarkers(force = false) {
-  const t = video.currentTime;
+  const t = player.currentTime;
   const now = [...P.subtitles, ...P.comments].filter(x => t >= x.start && t < x.end).map(x => x.id);
   const key = now.join(',');
   if (!force && key === lastNowKey) return;
@@ -1705,6 +2207,7 @@ function importCues(cues, lang) {
   sortItems();
   commit();
   renderAll();
+  showTab('sub');
   toast(`匯入完成：新增 ${added} 句` + (merged ? `，合併到現有字幕 ${merged} 句` : ''));
 }
 
@@ -1726,7 +2229,7 @@ function askLanguage(title) {
 }
 
 async function importSubtitleFile(file) {
-  if (!S.file) return toast('請先開啟影片');
+  if (!ready()) return toast('請先開啟影片');
   const cues = parseSubtitleFile(await file.text());
   if (!cues.length) return toast('這個檔案裡找不到字幕（支援 SRT、VTT）', true);
   const lang = await askLanguage(`「${file.name}」（${cues.length} 句）是什麼語言？`);
@@ -1764,7 +2267,7 @@ function buildSubtitleFile(lang, fmt, applyCuts) {
 // =====================================================================
 function openExport() {
   commit();
-  if (!S.file) return toast('請先開啟影片');
+  if (!ready()) return toast('請先開啟影片');
   const hasCuts = P.cuts.length > 0;
   $('#exApplyCuts').checked = hasCuts;
   $('#exApplyCuts').disabled = !hasCuts;
@@ -1776,7 +2279,9 @@ function openExport() {
   $('#exVPrimary').value = P.display.primary;
   $('#exVSecondary').value = P.display.secondary;
 
-  const vw = video.videoWidth, vh = video.videoHeight;
+  const miss = missingMedia();
+  if (miss.length) toast(`請先開啟所有影片才能輸出 MP4：${miss.map(m => m.name).join('、')}`, true);
+  const { W: vw, H: vh } = S.out || outputSize();
   const short = Math.min(vw, vh);
   const opts = [[0, `原始（${vw}×${vh}）`]];
   for (const p of [1080, 720, 480]) if (p < short) opts.push([p, `${p}p`]);
@@ -1785,7 +2290,7 @@ function openExport() {
   vol.nextElementSibling.textContent = vol.value + '%';
 
   const ok = MB && 'VideoEncoder' in window;
-  $('#exVideoBtn').disabled = !ok || !!exportJob;
+  $('#exVideoBtn').disabled = !ok || !!exportJob || miss.length > 0;
   $('#exVSupport').textContent = ok ? '' : '這個瀏覽器不支援影片輸出，請改用最新版 Chrome 或 Edge。';
   $('#exportDlg').showModal();
 }
@@ -1878,33 +2383,164 @@ $('#exCancelBtn').addEventListener('click', async () => {
   try { if (exportJob.output) await exportJob.output.cancel(); } catch { /* ignore */ }
 });
 
+/** 依序讀取一支影片的畫面（已縮放成窗格大小），可跳到任意時間 */
+class FrameReader {
+  constructor(track, w, h, fit) {
+    this.sink = new MB.CanvasSink(track, { width: w, height: h, fit, poolSize: 4 });
+    this.iter = null;
+    this.cur = null;
+    this.next = null;
+  }
+  async pull() {
+    const r = await this.iter.next();
+    return r.done ? null : r.value;
+  }
+  async restart(t) {
+    if (this.iter) await this.iter.return();
+    this.iter = this.sink.canvases(Math.max(0, t));
+    this.cur = await this.pull();
+    this.next = this.cur ? await this.pull() : null;
+  }
+  /** 回傳 t 秒（影片本身的時間）要顯示的畫面 */
+  async frameAt(t) {
+    const back = this.cur && t < this.cur.timestamp - 0.05;
+    const jump = this.cur && this.next && t > this.next.timestamp + 2;
+    if (!this.iter || back || jump) await this.restart(t);
+    while (this.next && this.next.timestamp <= t + 1e-4) {
+      this.cur = this.next;
+      this.next = await this.pull();
+    }
+    return this.cur ? this.cur.canvas : null;
+  }
+  async close() { if (this.iter) await this.iter.return(); }
+}
+
+/** 依序讀取一支影片的聲音（轉成立體聲浮點數），供混音使用 */
+class AudioReader {
+  constructor(track) {
+    this.sink = new MB.AudioSampleSink(track);
+    this.iter = null;
+    this.rate = track.sampleRate || 48000;
+    this.L = new Float32Array(0);
+    this.R = new Float32Array(0);
+    this.bufStart = 0;
+    this.fresh = true;
+    this.done = false;
+  }
+  end() { return this.bufStart + this.L.length / this.rate; }
+  async restart(t) {
+    if (this.iter) await this.iter.return();
+    this.iter = this.sink.samples(Math.max(0, t));
+    this.L = new Float32Array(0);
+    this.R = new Float32Array(0);
+    this.bufStart = t;
+    this.fresh = true;
+    this.done = false;
+  }
+  /** 確保緩衝區涵蓋 [s0, s1]（影片本身的時間） */
+  async ensure(s0, s1) {
+    if (!this.iter || s0 < this.bufStart - 0.05 || s0 > this.end() + 1) await this.restart(s0);
+    const drop = Math.floor((s0 - this.bufStart) * this.rate) - 8;
+    if (drop > 0 && drop < this.L.length) {
+      this.L = this.L.slice(drop);
+      this.R = this.R.slice(drop);
+      this.bufStart += drop / this.rate;
+    }
+    const addL = [], addR = [];
+    let addLen = 0;
+    while (!this.done && this.end() + addLen / this.rate < s1 + 2 / this.rate) {
+      const r = await this.iter.next();
+      if (r.done) { this.done = true; break; }
+      const smp = r.value;
+      if (this.fresh) { this.rate = smp.sampleRate; this.bufStart = smp.timestamp; this.fresh = false; }
+      const n = smp.numberOfFrames;
+      const gap = smp.timestamp - (this.end() + addLen / this.rate);
+      let skip = 0;
+      if (gap > 0.01) {
+        const z = Math.round(gap * this.rate);
+        addL.push(new Float32Array(z)); addR.push(new Float32Array(z)); addLen += z;
+      } else if (gap < -0.01) {
+        skip = Math.min(n, Math.round(-gap * this.rate));
+      }
+      const cnt = n - skip;
+      if (cnt > 0) {
+        const l = new Float32Array(cnt);
+        smp.copyTo(l, { planeIndex: 0, format: 'f32-planar', frameOffset: skip, frameCount: cnt });
+        let r2 = l;
+        if (smp.numberOfChannels > 1) {
+          r2 = new Float32Array(cnt);
+          smp.copyTo(r2, { planeIndex: 1, format: 'f32-planar', frameOffset: skip, frameCount: cnt });
+        }
+        addL.push(l); addR.push(r2); addLen += cnt;
+      }
+      smp.close();
+    }
+    if (addLen) {
+      const nl = new Float32Array(this.L.length + addLen), nr = new Float32Array(this.L.length + addLen);
+      nl.set(this.L); nr.set(this.R);
+      let o = this.L.length;
+      for (let i = 0; i < addL.length; i++) { nl.set(addL[i], o); nr.set(addR[i], o); o += addL[i].length; }
+      this.L = nl; this.R = nr;
+    }
+  }
+  /** 把 s0 開始的 n 個輸出取樣（輸出取樣率 outRate）乘上音量後加進 data（平面立體聲） */
+  mixInto(data, n, s0, outRate, gain, dur) {
+    const L = this.L, R = this.R, len = L.length;
+    if (!len) return;
+    for (let i = 0; i < n; i++) {
+      const st = s0 + i / outRate;
+      if (st < 0 || st >= dur) continue;
+      const pos = (st - this.bufStart) * this.rate;
+      const i0 = Math.floor(pos);
+      if (i0 < 0 || i0 >= len) continue;
+      const i1 = i0 + 1 < len ? i0 + 1 : i0;
+      const f = pos - i0;
+      data[i] += (L[i0] + (L[i1] - L[i0]) * f) * gain;
+      data[n + i] += (R[i0] + (R[i1] - R[i0]) * f) * gain;
+    }
+  }
+  async close() { if (this.iter) await this.iter.return(); }
+}
+
 async function exportVideo(opt, fileHandle, onProgress) {
   const job = exportJob;
   onProgress(0, '讀取影片…');
-  const input = new MB.Input({ source: new MB.BlobSource(S.file), formats: MB.ALL_FORMATS });
-  const vTrack = await input.getPrimaryVideoTrack();
-  if (!vTrack) throw new Error('找不到影像軌');
-  if (!(await vTrack.canDecode())) throw new Error('這個瀏覽器無法解碼此影片的編碼格式');
-  const aTrack = await input.getPrimaryAudioTrack();
-  const useAudio = aTrack && opt.volume > 0 && (await aTrack.canDecode());
+
+  // 每支影片開啟一次
+  const srcs = new Map();
+  for (const L of S.layers) {
+    if (srcs.has(L.m.id)) continue;
+    const rt = S.files.get(L.m.id);
+    if (!rt) throw new Error(`尚未開啟影片「${L.m.name}」`);
+    const input = new MB.Input({ source: new MB.BlobSource(rt.file), formats: MB.ALL_FORMATS });
+    const vt = await input.getPrimaryVideoTrack();
+    if (!vt) throw new Error(`「${L.m.name}」找不到影像軌`);
+    if (!(await vt.canDecode())) throw new Error(`這個瀏覽器無法解碼「${L.m.name}」的影像格式`);
+    const at = await input.getPrimaryAudioTrack();
+    const aOk = at && (await at.canDecode());
+    const stats = await vt.computePacketStats(120);
+    srcs.set(L.m.id, { vt, at: aOk ? at : null, fps: stats.averagePacketRate || 30 });
+  }
+  if (!srcs.size) throw new Error('沒有可以輸出的影片');
 
   // 輸出尺寸
-  const srcW = vTrack.displayWidth, srcH = vTrack.displayHeight;
+  const { W: OW, H: OH } = S.out;
   let scale = 1;
-  if (opt.res && Math.min(srcW, srcH) > opt.res) scale = opt.res / Math.min(srcW, srcH);
-  const W = Math.max(2, Math.round(srcW * scale / 2) * 2);
-  const H = Math.max(2, Math.round(srcH * scale / 2) * 2);
+  if (opt.res && Math.min(OW, OH) > opt.res) scale = opt.res / Math.min(OW, OH);
+  const W = Math.max(2, Math.round(OW * scale / 2) * 2);
+  const H = Math.max(2, Math.round(OH * scale / 2) * 2);
 
-  const stats = await vTrack.computePacketStats(120);
-  let fps = stats.averagePacketRate || 30;
+  let fps = Math.min(60, Math.max(...[...srcs.values()].map(s => s.fps)));
   if (Math.abs(fps - Math.round(fps)) < 0.02) fps = Math.round(fps);
+  if (!(fps > 0)) fps = 30;
 
   const vCodec = await MB.getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'av1'], { width: W, height: H });
   if (!vCodec) throw new Error('這個瀏覽器無法編碼影片（不支援 H.264 / VP9 / AV1）');
-  let aCodec = null;
-  if (useAudio) {
-    aCodec = await MB.getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: Math.min(2, aTrack.numberOfChannels), sampleRate: aTrack.sampleRate });
-  }
+  const OUT_RATE = 48000;
+  const audioLayers = opt.volume > 0 ? S.layers.filter(L => srcs.get(L.m.id).at && (L.m.volume ?? 100) > 0) : [];
+  const aCodec = audioLayers.length
+    ? await MB.getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: 2, sampleRate: OUT_RATE })
+    : null;
 
   const quality = { high: MB.QUALITY_HIGH, medium: MB.QUALITY_MEDIUM, low: MB.QUALITY_LOW }[opt.quality] || MB.QUALITY_HIGH;
   let target, writable = null;
@@ -1926,7 +2562,6 @@ async function exportVideo(opt, fileHandle, onProgress) {
   const ctx = canvas.getContext('2d', { alpha: false });
   const videoSource = new MB.CanvasSource(canvas, { codec: vCodec, bitrate: quality, keyFrameInterval: 2 });
   output.addVideoTrack(videoSource, { frameRate: fps });
-
   let audioSource = null;
   if (aCodec) {
     audioSource = new MB.AudioSampleSource({ codec: aCodec, bitrate: quality });
@@ -1938,63 +2573,81 @@ async function exportVideo(opt, fileHandle, onProgress) {
   const cuts = mergedCuts();
   const total = ranges.reduce((a, [s, e]) => a + (e - s), 0) || 1;
   const renderOpt = { primary: opt.primary, secondary: opt.secondary, subs: opt.subs, cmts: opt.cmts, editor: false };
+  const bg = P.mode === 'grid' ? P.grid.bg : '#000000';
 
   let vDone = 0, aDone = 0;
-  const report = () => onProgress(Math.min(vDone, aCodec ? aDone : vDone) / total);
+  const report = () => onProgress(Math.min(vDone, audioSource ? aDone : vDone) / total);
 
   const videoTask = async () => {
-    const sink = new MB.CanvasSink(vTrack, { width: W, height: H, fit: 'contain', poolSize: 2 });
-    let lastOut = -1;
-    for (const [rs, re] of ranges) {
-      for await (const wc of sink.canvases(rs, re)) {
-        if (job.cancelled) return;
-        const s = Math.max(wc.timestamp, rs);
-        const e = Math.min(wc.timestamp + (wc.duration || 1 / fps), re);
-        if (e - s <= 1e-4) continue;
-        const outT = mapTime(s, cuts);
-        if (outT <= lastOut) continue;
-        lastOut = outT;
-        ctx.fillStyle = '#000';
-        ctx.fillRect(0, 0, W, H);
-        ctx.drawImage(wc.canvas, 0, 0, W, H);
-        renderOverlay(ctx, W, H, s, renderOpt);
-        await videoSource.add(outT, e - s);
-        vDone = mapTime(e, cuts);
-        report();
+    const vls = S.layers.map(L => {
+      const r = L.rect;
+      const x = Math.round(r.x * W), y = Math.round(r.y * H);
+      const w = Math.max(2, Math.round((r.x + r.w) * W) - x), h = Math.max(2, Math.round((r.y + r.h) * H) - y);
+      return { L, x, y, w, h, reader: new FrameReader(srcs.get(L.m.id).vt, w, h, L.fit) };
+    });
+    try {
+      for (const [a, b] of ranges) {
+        const n = Math.max(1, Math.ceil((b - a) * fps - 1e-6));
+        for (let k = 0; k < n; k++) {
+          if (job.cancelled) return;
+          const T = a + k / fps;
+          ctx.fillStyle = bg;
+          ctx.fillRect(0, 0, W, H);
+          for (const vl of vls) {
+            let local = T - vl.L.start;
+            if (local < 0) continue;
+            if (local >= vl.L.dur) {
+              if (!vl.L.hold) continue;
+              local = Math.max(0, vl.L.dur - 0.001);
+            }
+            const c = await vl.reader.frameAt(local);
+            if (c) ctx.drawImage(c, vl.x, vl.y, vl.w, vl.h);
+          }
+          renderOverlay(ctx, W, H, T, renderOpt);
+          const outT = mapTime(T, cuts);
+          await videoSource.add(outT, 1 / fps);
+          vDone = outT + 1 / fps;
+          report();
+        }
       }
+      videoSource.close();
+    } finally {
+      for (const vl of vls) await vl.reader.close().catch(() => {});
     }
-    videoSource.close();
   };
 
   const audioTask = async () => {
     if (!audioSource) return;
-    const sink = new MB.AudioSampleSink(aTrack);
-    let cursor = null;
-    for (const [rs, re] of ranges) {
-      for await (const smp of sink.samples(rs, re)) {
-        if (job.cancelled) { smp.close(); return; }
-        const sr = smp.sampleRate;
-        const f0 = clamp(Math.round((rs - smp.timestamp) * sr), 0, smp.numberOfFrames);
-        const f1 = clamp(Math.round((re - smp.timestamp) * sr), 0, smp.numberOfFrames);
-        const n = f1 - f0;
-        if (n <= 0) { smp.close(); continue; }
-        const ch = Math.min(2, smp.numberOfChannels);
-        const data = new Float32Array(n * ch);
-        for (let c = 0; c < ch; c++) {
-          smp.copyTo(data.subarray(c * n, (c + 1) * n), { planeIndex: c, format: 'f32-planar', frameOffset: f0, frameCount: n });
+    const als = audioLayers.map(L => ({ L, gain: (L.m.volume ?? 100) / 100 * opt.volume, reader: new AudioReader(srcs.get(L.m.id).at) }));
+    const CHUNK = 0.5;
+    let outFrames = 0;
+    try {
+      for (const [a, b] of ranges) {
+        for (let c0 = a; c0 < b - 1e-9; c0 += CHUNK) {
+          if (job.cancelled) return;
+          const c1 = Math.min(b, c0 + CHUNK);
+          const n = Math.round(mapTime(c1, cuts) * OUT_RATE) - outFrames;
+          if (n <= 0) continue;
+          const data = new Float32Array(n * 2);
+          for (const al of als) {
+            const s0 = c0 - al.L.start, s1 = c1 - al.L.start;
+            if (s1 <= 0 || s0 >= al.L.dur) continue;
+            await al.reader.ensure(Math.max(0, s0), Math.min(al.L.dur, s1));
+            al.reader.mixInto(data, n, s0, OUT_RATE, al.gain, al.L.dur);
+          }
+          for (let i = 0; i < data.length; i++) data[i] = data[i] > 1 ? 1 : data[i] < -1 ? -1 : data[i];
+          const smp = new MB.AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate: OUT_RATE, timestamp: outFrames / OUT_RATE });
+          await audioSource.add(smp);
+          smp.close();
+          outFrames += n;
+          aDone = outFrames / OUT_RATE;
+          report();
         }
-        if (opt.volume !== 1) for (let i = 0; i < data.length; i++) data[i] = clamp(data[i] * opt.volume, -1, 1);
-        if (cursor == null) cursor = Math.max(0, mapTime(smp.timestamp + f0 / sr, cuts));
-        const out = new MB.AudioSample({ data, format: 'f32-planar', numberOfChannels: ch, sampleRate: sr, timestamp: cursor });
-        cursor += n / sr;
-        smp.close();
-        await audioSource.add(out);
-        out.close();
-        aDone = cursor;
-        report();
       }
+      audioSource.close();
+    } finally {
+      for (const al of als) await al.reader.close().catch(() => {});
     }
-    audioSource.close();
   };
 
   try {
@@ -2019,6 +2672,7 @@ async function exportVideo(opt, fileHandle, onProgress) {
 // 全部重繪
 // =====================================================================
 function renderAll() {
+  renderMediaPanel();
   renderLangSelects();
   renderLangTable();
   renderStyleForm();
@@ -2038,10 +2692,16 @@ bindEditor($('#cmtEditor'));
 $('#openVideoBtn').addEventListener('click', () => $('#videoInput').click());
 $('#openProjBtn').addEventListener('click', () => $('#projInput').click());
 $('#saveProjBtn').addEventListener('click', saveProject);
-$('#videoInput').addEventListener('change', e => { openVideoFile(e.target.files[0]); e.target.value = ''; });
+$('#videoInput').addEventListener('change', e => {
+  const relink = S.relinkId;
+  S.relinkId = null;
+  e.target.multiple = true;
+  addMediaFiles(e.target.files, relink);
+  e.target.value = '';
+});
 $('#projInput').addEventListener('change', e => { if (e.target.files[0]) openProjectFile(e.target.files[0]); e.target.value = ''; });
 $('#subInput').addEventListener('change', e => { if (e.target.files[0]) importSubtitleFile(e.target.files[0]); e.target.value = ''; });
-$('#importSubBtn').addEventListener('click', () => { if (!S.file) return toast('請先開啟影片'); $('#subInput').click(); });
+$('#importSubBtn').addEventListener('click', () => { if (!ready()) return toast('請先開啟影片'); $('#subInput').click(); });
 $('#undoBtn').addEventListener('click', undo);
 $('#redoBtn').addEventListener('click', redo);
 $('#exportBtn').addEventListener('click', openExport);
@@ -2082,11 +2742,13 @@ window.addEventListener('drop', e => {
   e.preventDefault();
   dragDepth = 0;
   document.body.classList.remove('dragging');
-  for (const f of e.dataTransfer.files) {
+  const files = Array.from(e.dataTransfer.files);
+  for (const f of files) {
     if (/\.json$/i.test(f.name)) openProjectFile(f);
     else if (/\.(srt|vtt)$/i.test(f.name)) importSubtitleFile(f);
-    else if (f.type.startsWith('video/') || /\.(mp4|m4v|mov|webm|mkv|ogv)$/i.test(f.name)) openVideoFile(f);
   }
+  const vids = files.filter(isVideoFile);
+  if (vids.length) addMediaFiles(vids);
 });
 
 // 快捷鍵
@@ -2103,13 +2765,13 @@ document.addEventListener('keydown', e => {
   if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
   if (mod || e.altKey) return;
 
-  const t = video.currentTime;
+  const t = player.currentTime;
   switch (e.key) {
     case ' ': e.preventDefault(); togglePlay(); break;
     case 'ArrowLeft': e.preventDefault(); seek(t - (e.shiftKey ? 5 : 1)); break;
     case 'ArrowRight': e.preventDefault(); seek(t + (e.shiftKey ? 5 : 1)); break;
-    case ',': video.pause(); seek(t - FRAME); break;
-    case '.': video.pause(); seek(t + FRAME); break;
+    case ',': player.pause(); seek(t - FRAME); break;
+    case '.': player.pause(); seek(t + FRAME); break;
     case 'ArrowUp': e.preventDefault(); gotoCue(-1); break;
     case 'ArrowDown': e.preventDefault(); gotoCue(1); break;
     case 'Home': seek(0); break;
@@ -2143,9 +2805,10 @@ new ResizeObserver(layoutStage).observe(stage);
 new ResizeObserver(() => { renderTimeline(); }).observe(tlScroll);
 
 if (!MB) toast('找不到 lib/mediabunny 檔案：波形與影片輸出功能無法使用', true);
+computeLayers();
 renderAll();
 layoutStage();
 
 // 測試用
-window.__editor = { get P() { return P; }, S, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
+window.__editor = { get P() { return P; }, S, player, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
 })();

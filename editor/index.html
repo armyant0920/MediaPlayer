@@ -10,7 +10,7 @@
   <!-- ================= 工具列 ================= -->
   <header id="toolbar">
     <h1>🎞️ 多語字幕編輯器</h1>
-    <button class="primary" id="openVideoBtn" title="開啟影片 (Ctrl+O)">開啟影片</button>
+    <button class="primary" id="openVideoBtn" title="加入影片，可一次選多支 (Ctrl+O)">＋ 加入影片</button>
     <button id="openProjBtn" title="開啟之前儲存的專案檔 (.json)">開啟專案</button>
     <button id="saveProjBtn" title="儲存專案 (Ctrl+S)">儲存專案</button>
     <span class="sep"></span>
@@ -27,7 +27,7 @@
     <span id="saveState" class="muted"></span>
     <button class="primary" id="exportBtn" title="輸出字幕檔或影片 (Ctrl+E)">輸出 ⇩</button>
     <button id="helpBtn" title="說明與快捷鍵 (?)">？</button>
-    <input type="file" id="videoInput" accept="video/*,.mkv,.mov,.m4v,.webm" hidden>
+    <input type="file" id="videoInput" accept="video/*,.mkv,.mov,.m4v,.webm" multiple hidden>
     <input type="file" id="projInput" accept=".json,application/json" hidden>
     <input type="file" id="subInput" accept=".srt,.vtt,text/vtt" hidden>
   </header>
@@ -36,11 +36,12 @@
     <!-- ================= 左：預覽 + 時間軸 ================= -->
     <section id="left">
       <div id="stage">
-        <video id="video" playsinline preload="auto"></video>
+        <div id="layers"></div>
         <canvas id="overlay"></canvas>
         <div id="stageEmpty">
-          <div class="big">開啟影片開始編輯</div>
-          <div>按上方「開啟影片」或把影片拖進來</div>
+          <div class="big">加入影片開始編輯</div>
+          <div>按上方「＋ 加入影片」或把影片拖進來，可以一次選多支</div>
+          <div>多支影片可以「前後接續」剪成一支，或「多窗格同畫面」合成一支</div>
           <div class="muted">影片只在你的電腦上處理，不會上傳</div>
         </div>
       </div>
@@ -68,6 +69,7 @@
       <div id="timeline">
         <div id="tlLabels">
           <div class="lbl ruler-lbl"></div>
+          <div class="lbl" data-row="media">素材</div>
           <div class="lbl" data-row="wave">聲音</div>
           <div class="lbl" data-row="cut">剪輯</div>
           <div class="lbl" data-row="sub">字幕</div>
@@ -76,6 +78,7 @@
         <div id="tlScroll">
           <div id="tlInner">
             <canvas id="tlRuler"></canvas>
+            <div class="row" id="rowMedia"></div>
             <div class="row" id="rowWave"><canvas id="waveCanvas"></canvas></div>
             <div class="row" id="rowCut"></div>
             <div class="row" id="rowSub"></div>
@@ -91,13 +94,40 @@
     <!-- ================= 右：編輯面板 ================= -->
     <aside id="panel">
       <nav id="tabs">
-        <button data-tab="sub" class="on">字幕</button>
+        <button data-tab="media" class="on">素材</button>
+        <button data-tab="sub">字幕</button>
         <button data-tab="cmt">註解</button>
         <button data-tab="lang">語言 / 翻譯</button>
         <button data-tab="style">樣式</button>
       </nav>
 
-      <div class="tab" id="tab-sub">
+      <div class="tab" id="tab-media">
+        <div class="seg">
+          <label><input type="radio" name="mode" value="sequence"> 前後接續</label>
+          <label><input type="radio" name="mode" value="grid"> 多窗格同畫面</label>
+        </div>
+        <p class="hint" id="modeHint"></p>
+        <div class="tab-actions"><button class="primary" id="addMediaBtn">＋ 加入影片</button></div>
+        <div id="mediaList"></div>
+        <div id="gridSettings" hidden>
+          <h3>多窗格版面</h3>
+          <div class="form-grid">
+            <label>版面</label><select id="gridLayout"></select>
+            <label>畫面填法</label>
+            <select id="gridFit">
+              <option value="cover">填滿窗格（邊緣會裁切）</option>
+              <option value="contain">完整顯示（可能有黑邊）</option>
+            </select>
+            <label>窗格間距</label><div class="range"><input type="range" id="gridGap" min="0" max="5" step="0.25"><output></output></div>
+            <label>背景顏色</label><input type="color" id="gridBg">
+          </div>
+        </div>
+        <h3>輸出畫面尺寸</h3>
+        <select id="canvasPreset"></select>
+        <p class="hint">音量超過 100% 只會套用在輸出的影片上，預覽最多 100%。</p>
+      </div>
+
+      <div class="tab" id="tab-sub" hidden>
         <div class="tab-actions">
           <button id="addSubBtn2">＋ 在目前位置新增</button>
           <button id="importSubBtn" title="匯入 SRT / VTT 字幕檔">匯入字幕檔</button>
@@ -246,7 +276,7 @@
       <h2>使用說明</h2>
       <h3>基本流程</h3>
       <ol class="steps">
-        <li>開啟影片（取得授權的檔案）。</li>
+        <li>加入影片（取得授權的檔案）。多支影片可在「素材」分頁選擇「前後接續」或「多窗格同畫面」，並調整順序、音量與開始時間。</li>
         <li>在「字幕」分頁逐句新增字幕：播放到開始的地方按 <kbd>N</kbd>，打字，按 <kbd>Enter</kbd> 接著下一句。</li>
         <li>用 <kbd>[</kbd> <kbd>]</kbd> 把選取的字幕開始 / 結束對齊到目前播放位置，或在時間軸上直接拖曳。</li>
         <li>在「註解」分頁加上你自己的說明文字框，在畫面上拖曳擺放位置。</li>
