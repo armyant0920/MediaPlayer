@@ -424,7 +424,41 @@ label.inline { display: inline-flex; align-items: center; gap: 5px; margin-right
 .mc-warn { color: #fbbf24; font-size: 12.5px; margin-top: 6px; display: flex; align-items: center; gap: 8px; }
 .mc-warn button { padding: 1px 8px; font-size: 12px; }
 #canvasPreset { width: 100%; }
-#tabs button { font-size: 13.5px; }
+#tabs button { font-size: 13px; padding: 9px 2px; white-space: nowrap; }
+
+/* ================= 音訊 / 特效 / 字型 ================= */
+.blk.aud { background: rgba(52, 211, 153, 0.22); border-color: rgba(16, 185, 129, 0.9); }
+.blk.aud.sfx { background: rgba(167, 139, 250, 0.28); border-color: rgba(167, 139, 250, 0.9); }
+.blk.aud.missing { background: repeating-linear-gradient(135deg, rgba(154, 161, 173, 0.25) 0 6px, transparent 6px 12px); border-color: #9aa1ad; color: #fbbf24; }
+.lib-grid { display: flex; flex-direction: column; gap: 4px; }
+.lib-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.lib-item button { padding: 2px 8px; font-size: 12px; }
+.lib-item button[data-prev] { width: 30px; padding: 2px 0; }
+.lib-name { flex: 1; min-width: 0; font-size: 13px; }
+.lib-name small { display: block; color: var(--muted); font-size: 11.5px; }
+.lib-item .mono { font-size: 11.5px; }
+#transBox.disabled { opacity: 0.45; pointer-events: none; }
+#audMissing { margin-bottom: 8px; }
+.font-prev { font-size: 20px; line-height: 1.3; padding: 2px 0 4px; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; }
+.font-list { list-style: none; padding: 0; margin: 0 0 8px; }
+.font-list li { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border); font-size: 17px; }
+.font-list li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.font-list button { padding: 1px 7px; font-size: 12px; }
+.font-tips { margin: 4px 0 10px; font-size: 13px; }
+.font-tips summary { cursor: pointer; color: var(--accent); }
+.font-tips ul { padding-left: 20px; margin: 6px 0; }
+.font-tips li { margin: 3px 0; }
+.font-tips a { color: var(--accent); }
+.look-card { cursor: default; }
+.look-card select { flex: 1; min-width: 0; }
 
 /* ================= 對話框 ================= */
 dialog {

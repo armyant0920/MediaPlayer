@@ -29,6 +29,33 @@ const COMMENT_THEMES = {
   glass:  { label: '半透明', bg: 'rgba(0,0,0,0.5)', fg: '#ffffff', accent: 'rgba(255,255,255,0.85)' },
 };
 const FONT_STACK = '"Noto Sans TC","Noto Sans CJK TC","Microsoft JhengHei","PingFang TC","Hiragino Sans","Noto Sans","Segoe UI",system-ui,sans-serif';
+// 字型：內建選項使用電腦已安裝的字型（找不到時自動退回預設黑體）；也可以匯入字型檔
+const FONT_PRESETS = [
+  ['default', '黑體（預設）', FONT_STACK],
+  ['heavy', '特粗黑體', FONT_STACK, 900],
+  ['serif', '明體 / 宋體', '"Noto Serif TC","Noto Serif CJK TC","Source Han Serif TC","PMingLiU","MingLiU","Songti TC","STSong","Noto Serif",serif'],
+  ['kai', '楷體', '"DFKai-SB","BiauKai","標楷體","Kaiti TC","STKaiti","KaiTi",serif'],
+  ['round', '圓體', '"jf-openhuninn-2.0","jf open 粉圓 2.0","Yuanti TC","Arial Rounded MT Bold",' + FONT_STACK],
+  ['hand', '手寫 / 文楷', '"LXGW WenKai TC","LXGW WenKai","霞鶩文楷 TC","Xingkai TC","Segoe Print","Comic Sans MS",' + FONT_STACK],
+  ['impact', '粗標題（英數字）', 'Impact,"Arial Black","Helvetica Neue",' + FONT_STACK],
+  ['mono', '打字機', '"Courier New",Consolas,"Noto Sans Mono CJK TC","MingLiU",' + FONT_STACK.replace(/,sans-serif$/, '') + ',monospace'],
+];
+// 畫面濾鏡（CSS filter，預覽與輸出共用）
+const LOOKS = [
+  ['none', '原色', ''],
+  ['vivid', '鮮豔', 'saturate(1.4) contrast(1.06)'],
+  ['warm', '暖色', 'url(#look-warm) saturate(1.08)'],
+  ['cool', '冷色', 'url(#look-cool)'],
+  ['vintage', '復古', 'sepia(0.5) contrast(1.05) saturate(0.9) brightness(1.02)'],
+  ['soft', '褪色 / 日系', 'contrast(0.86) saturate(0.78) brightness(1.08)'],
+  ['drama', '高對比', 'contrast(1.35) saturate(1.1)'],
+  ['bw', '黑白', 'grayscale(1)'],
+  ['noir', '黑白高對比', 'grayscale(1) contrast(1.5) brightness(0.95)'],
+];
+const COMMENT_ANIMS = [
+  ['', '依樣式設定（淡入淡出）'], ['fade', '淡入淡出'], ['pop', '彈出'], ['slide', '由下滑入'], ['type', '打字機（逐字出現）'], ['none', '無動畫'],
+];
+const TRANSITIONS = [['none', '無（直接切換）'], ['black', '黑場（淡出再淡入）'], ['white', '閃白']];
 const FRAME = 1 / 30;
 const MIN_LEN = 0.1;
 const DEFAULT_SUB_LEN = 2.5;
@@ -45,7 +72,10 @@ function newProject() {
     version: 1,
     nextId: 1,
     mode: 'sequence',          // 'sequence' 前後接續 | 'grid' 多窗格同畫面
-    media: [],                 // { id, name, size, duration, w, h, volume, offset }
+    media: [],                 // { id, name, size, duration, w, h, volume, offset, look, bright, contrast, sat }
+    audio: [],                 // 音樂 / 音效：{ id, src: 'file'|'gen', gen, name, size, srcDur, start, end, in, volume, fadeIn, fadeOut, loop }
+    mix: { orig: 100 },        // 影片原音的整體音量
+    fx: { fadeIn: 0, fadeOut: 0, trans: 'none', transDur: 0.6 },
     grid: { layout: 'grid', fit: 'cover', gap: 0.5, bg: '#000000' },
     canvas: { preset: 'auto' },
     languages: [{ code: 'zh-TW', name: '繁體中文' }],
@@ -57,9 +87,9 @@ function newProject() {
       sub: {
         size: 5.5, color: '#ffffff', outline: '#000000', outlineW: 14,
         box: false, boxColor: '#000000', boxOpacity: 55, bottom: 7,
-        size2: 78, color2: '#ffe27a',
+        size2: 78, color2: '#ffe27a', font: 'default',
       },
-      cmt: { size: 3.6, fade: true },
+      cmt: { size: 3.6, fade: true, font: 'default' },
     },
   };
 }
@@ -160,8 +190,11 @@ const store = {
 // 專案資料操作
 // =====================================================================
 function findItem(kind, id) {
-  const arr = kind === 'sub' ? P.subtitles : kind === 'cmt' ? P.comments : P.cuts;
-  return arr.find(x => x.id === id) || null;
+  return itemsOf(kind).find(x => x.id === id) || null;
+}
+
+function itemsOf(kind) {
+  return kind === 'sub' ? P.subtitles : kind === 'cmt' ? P.comments : kind === 'aud' ? P.audio : P.cuts;
 }
 
 function selectedItem() {
@@ -172,6 +205,7 @@ function sortItems() {
   P.subtitles.sort((a, b) => a.start - b.start || a.end - b.end);
   P.comments.sort((a, b) => a.start - b.start || a.end - b.end);
   P.cuts.sort((a, b) => a.start - b.start);
+  P.audio.sort((a, b) => a.start - b.start);
 }
 
 function itemText(item, lang) {
@@ -295,6 +329,7 @@ function afterProjectReplaced(resetSel = true) {
   updateEmptyStage();
   if (resetSel || (S.sel && !selectedItem())) S.sel = null;
   renderAll();
+  if (player._playing) scheduleClipAudio();
 }
 
 function normalizeProject() {
@@ -313,14 +348,24 @@ function normalizeProject() {
   P.mode = P.mode === 'grid' ? 'grid' : 'sequence';
   P.grid = Object.assign({}, d.grid, P.grid);
   P.canvas = Object.assign({}, d.canvas, P.canvas);
-  for (const m of P.media) { m.volume ??= 100; m.offset ??= 0; }
+  for (const m of P.media) {
+    m.volume ??= 100; m.offset ??= 0;
+    m.look ??= 'none'; m.bright ??= 100; m.contrast ??= 100; m.sat ??= 100;
+  }
+  P.audio = Array.isArray(P.audio) ? P.audio : [];
+  for (const a of P.audio) {
+    a.in ??= 0; a.volume ??= 100; a.fadeIn ??= 0; a.fadeOut ??= 0; a.loop = !!a.loop;
+    a.srcDur ??= a.end - a.start;
+  }
+  P.mix = Object.assign({}, d.mix, P.mix);
+  P.fx = Object.assign({}, d.fx, P.fx);
   P.style = { sub: Object.assign({}, d.style.sub, P.style && P.style.sub), cmt: Object.assign({}, d.style.cmt, P.style && P.style.cmt) };
   for (const c of P.comments) {
     c.x ??= 0.5; c.y ??= 0.2; c.w ??= 0.42; c.size ??= 1; c.theme ??= 'dark';
-    c.text ??= {};
+    c.text ??= {}; c.anim ??= ''; c.font ??= '';
   }
   for (const s of P.subtitles) s.text ??= {};
-  const maxId = [...P.subtitles, ...P.comments, ...P.cuts, ...P.media]
+  const maxId = [...P.subtitles, ...P.comments, ...P.cuts, ...P.media, ...P.audio]
     .map(x => parseInt(String(x.id).replace(/\D/g, ''), 10) || 0)
     .reduce((a, b) => Math.max(a, b), 0);
   P.nextId = Math.max(P.nextId || 1, maxId + 1);
@@ -394,7 +439,61 @@ function renderOverlay(ctx, W, H, t, opt) {
   const boxes = [];
   if (opt.cmts) drawComments(ctx, W, H, t, opt, boxes);
   if (opt.subs) drawSubtitles(ctx, W, H, t, opt);
+  drawFx(ctx, W, H, t);
   return boxes;
+}
+
+// ---------- 字型 ----------
+const userFonts = new Map();        // 已匯入的字型：family → FontFace
+
+function fontInfo(key) {
+  if (key && key.startsWith('u:')) {
+    const fam = key.slice(2);
+    return { stack: `"${fam.replace(/["\\]/g, '')}",${FONT_STACK}`, weight: 0, missing: !userFonts.has(fam), label: fam };
+  }
+  const p = FONT_PRESETS.find(f => f[0] === key) || FONT_PRESETS[0];
+  return { stack: p[2], weight: p[3] || 0, label: p[1] };
+}
+function fontCss(key, weight, size) {
+  const f = fontInfo(key);
+  return `${f.weight || weight} ${size}px ${f.stack}`;
+}
+
+// ---------- 開頭 / 結尾淡入淡出、影片之間的轉場 ----------
+/** 回傳 t 秒的效果強度：cover 蓋上去的顏色與不透明度，master 全部聲音的音量倍數，media 影片原音的倍數 */
+function fxAt(t, cuts = mergedCuts()) {
+  const fx = P.fx;
+  let master = 1, trans = 1;
+  if (fx.fadeIn > 0 || fx.fadeOut > 0) {
+    const o = mapTime(t, cuts), total = mapTime(S.duration, cuts);
+    if (fx.fadeIn > 0) master = Math.min(master, o / fx.fadeIn);
+    if (fx.fadeOut > 0) master = Math.min(master, (total - o) / fx.fadeOut);
+    master = clamp(master, 0, 1);
+  }
+  if (fx.trans !== 'none' && P.mode === 'sequence' && S.layers.length > 1) {
+    const half = Math.max(0.05, fx.transDur / 2);
+    for (let i = 1; i < S.layers.length; i++) trans = Math.min(trans, Math.abs(t - S.layers[i].start) / half);
+    trans = clamp(trans, 0, 1);
+  }
+  return { master, trans, media: fx.trans === 'black' ? trans : 1 };
+}
+
+function drawFx(ctx, W, H, t) {
+  const f = fxAt(t);
+  if (f.trans < 1) {
+    ctx.save();
+    ctx.globalAlpha = 1 - f.trans;
+    ctx.fillStyle = P.fx.trans === 'white' ? '#ffffff' : '#000000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+  if (f.master < 1) {
+    ctx.save();
+    ctx.globalAlpha = 1 - f.master;
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
 }
 
 function drawSubtitles(ctx, W, H, t, opt) {
@@ -409,7 +508,7 @@ function drawSubtitles(ctx, W, H, t, opt) {
     for (const [lang, fs, color] of [[opt.primary, fs1, st.color], [opt.secondary, fs2, st.color2]]) {
       if (!lang) continue;
       const txt = itemText(cue, lang).trim();
-      ctx.font = `700 ${fs}px ${FONT_STACK}`;
+      ctx.font = fontCss(st.font, 700, fs);
       if (txt) blocks.push({ lines: wrapText(ctx, txt, maxW, lang), fs, color, lang });
       else if (opt.editor) blocks.push({ lines: [`（${langName(lang)}：未填）`], fs: fs * 0.8, color: 'rgba(255,255,255,0.5)', lang, ghost: true });
     }
@@ -426,7 +525,7 @@ function drawSubtitles(ctx, W, H, t, opt) {
   ctx.textBaseline = 'middle';
   ctx.lineJoin = 'round';
   for (const b of blocks) {
-    ctx.font = `700 ${b.fs}px ${FONT_STACK}`;
+    ctx.font = fontCss(st.font, 700, b.fs);
     ctx.direction = RTL_RE.test(b.lang) ? 'rtl' : 'ltr';
     for (const line of b.lines) {
       const cy = y + lineH(b.fs) / 2;
@@ -449,11 +548,15 @@ function drawSubtitles(ctx, W, H, t, opt) {
   ctx.restore();
 }
 
+const easeOutCubic = k => 1 - Math.pow(1 - k, 3);
+const easeOutBack = k => 1 + 2.70158 * Math.pow(k - 1, 3) + 1.70158 * Math.pow(k - 1, 2);
+
 function drawComments(ctx, W, H, t, opt, boxes) {
   const base = H * P.style.cmt.size / 100;
   for (const c of P.comments) {
     if (!(t >= c.start && t < c.end)) continue;
     const th = COMMENT_THEMES[c.theme] || COMMENT_THEMES.dark;
+    const fkey = c.font || P.style.cmt.font;
     const fs1 = base * c.size;
     const fs2 = fs1 * 0.82;
     const padX = fs1 * 0.7, padY = fs1 * 0.5;
@@ -463,7 +566,7 @@ function drawComments(ctx, W, H, t, opt, boxes) {
     for (const [lang, fs, weight, alpha] of [[opt.primary, fs1, 700, 1], [opt.secondary, fs2, 500, 0.85]]) {
       if (!lang) continue;
       const txt = itemText(c, lang).trim();
-      ctx.font = `${weight} ${fs}px ${FONT_STACK}`;
+      ctx.font = fontCss(fkey, weight, fs);
       if (txt) parts.push({ lines: wrapText(ctx, txt, maxText, lang), fs, weight, alpha, lang });
       else if (opt.editor) parts.push({ lines: [`（${langName(lang)}：未填）`], fs: fs * 0.85, weight: 400, alpha: 0.55, lang });
     }
@@ -471,7 +574,7 @@ function drawComments(ctx, W, H, t, opt, boxes) {
 
     let textW = 0, textH = 0;
     for (const p of parts) {
-      ctx.font = `${p.weight} ${p.fs}px ${FONT_STACK}`;
+      ctx.font = fontCss(fkey, p.weight, p.fs);
       for (const l of p.lines) textW = Math.max(textW, ctx.measureText(l).width);
       textH += p.lines.length * p.fs * 1.3;
     }
@@ -480,11 +583,37 @@ function drawComments(ctx, W, H, t, opt, boxes) {
     const x = clamp(c.x * W - bw / 2, 0, Math.max(0, W - bw));
     const y = clamp(c.y * H - bh / 2, 0, Math.max(0, H - bh));
 
-    let alpha = 1;
-    if (P.style.cmt.fade && !opt.noFade) alpha = clamp(Math.min((t - c.start) / 0.3, (c.end - t) / 0.3), 0, 1);
+    // 出場動畫（暫停預覽時顯示完整的樣子，方便編輯）
+    const anim = c.anim || (P.style.cmt.fade ? 'fade' : 'none');
+    const age = t - c.start;
+    let alpha = 1, scale = 1, dy = 0, reveal = Infinity;
+    if (!opt.noFade && anim !== 'none') {
+      const out = clamp((c.end - t) / 0.3, 0, 1);
+      if (anim === 'fade') alpha = Math.min(clamp(age / 0.3, 0, 1), out);
+      else if (anim === 'pop') {
+        const k = clamp(age / 0.35, 0, 1);
+        scale = 0.4 + 0.6 * easeOutBack(k);
+        alpha = Math.min(clamp(age / 0.1, 0, 1), out);
+      } else if (anim === 'slide') {
+        const k = clamp(age / 0.45, 0, 1);
+        dy = (1 - easeOutCubic(k)) * H * 0.08;
+        alpha = Math.min(clamp(age / 0.3, 0, 1), out);
+      } else if (anim === 'type') {
+        const nChars = parts.reduce((a, p) => a + p.lines.reduce((b, l) => b + Array.from(l).length, 0), 0);
+        const dur = clamp(nChars * 0.05, 0.4, Math.max(0.4, Math.min(2.5, (c.end - c.start) * 0.6)));
+        reveal = Math.floor(nChars * clamp(age / dur, 0, 1));
+        alpha = Math.min(clamp(age / 0.15, 0, 1), out);
+      }
+    }
 
     ctx.save();
     ctx.globalAlpha = alpha;
+    if (scale !== 1 || dy) {
+      const cx = x + bw / 2, cy = y + bh / 2;
+      ctx.translate(cx, cy + dy);
+      ctx.scale(scale, scale);
+      ctx.translate(-cx, -cy);
+    }
     ctx.shadowColor = 'rgba(0,0,0,0.35)';
     ctx.shadowBlur = fs1 * 0.5;
     ctx.shadowOffsetY = fs1 * 0.12;
@@ -501,16 +630,23 @@ function drawComments(ctx, W, H, t, opt, boxes) {
 
     ctx.textBaseline = 'middle';
     let ty = y + padY;
+    let left = reveal;
     for (const p of parts) {
       const rtl = RTL_RE.test(p.lang);
       ctx.direction = rtl ? 'rtl' : 'ltr';
       ctx.textAlign = rtl ? 'right' : 'left';
-      ctx.font = `${p.weight} ${p.fs}px ${FONT_STACK}`;
+      ctx.font = fontCss(fkey, p.weight, p.fs);
       ctx.fillStyle = th.fg;
       ctx.globalAlpha = alpha * p.alpha;
       for (const l of p.lines) {
         const lh = p.fs * 1.3;
-        ctx.fillText(l, rtl ? x + bw - padX : x + bar + padX, ty + lh / 2);
+        let shown = l;
+        if (left !== Infinity) {
+          const chars = Array.from(l);
+          shown = chars.slice(0, Math.max(0, left)).join('');
+          left -= chars.length;
+        }
+        if (shown) ctx.fillText(shown, rtl ? x + bw - padX : x + bar + padX, ty + lh / 2);
         ty += lh;
       }
     }
@@ -631,6 +767,23 @@ function computeLayers() {
   S.duration = layers.reduce((a, L) => Math.max(a, L.start + L.dur), 0);
 }
 
+/** 影片的濾鏡（CSS filter 字串），預覽用在 <video>，輸出用在 canvas */
+function lookFilter(m) {
+  const parts = [];
+  const l = LOOKS.find(x => x[0] === m.look);
+  if (l && l[2]) parts.push(l[2]);
+  for (const [k, fn] of [['bright', 'brightness'], ['contrast', 'contrast'], ['sat', 'saturate']]) {
+    const v = Number(m[k] ?? 100);
+    if (Number.isFinite(v) && v !== 100) parts.push(`${fn}(${v / 100})`);
+  }
+  return parts.join(' ') || 'none';
+}
+// 冷色 / 暖色濾鏡用的色彩矩陣
+document.body.insertAdjacentHTML('beforeend', `<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="look-cool" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="0.9 0 0 0 0  0 1 0 0 0.015  0 0 1.12 0 0.05  0 0 0 1 0"/></filter>
+  <filter id="look-warm" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="1.1 0 0 0 0.03  0 1.02 0 0 0.01  0 0 0.85 0 0  0 0 0 1 0"/></filter>
+</svg>`);
+
 // =====================================================================
 // 預覽畫面
 // =====================================================================
@@ -666,7 +819,7 @@ function syncMediaElements() {
     const r = L.rect;
     Object.assign(rt.el.style, {
       left: r.x * 100 + '%', top: r.y * 100 + '%', width: r.w * 100 + '%', height: r.h * 100 + '%',
-      objectFit: L.fit, display: '',
+      objectFit: L.fit, display: '', filter: lookFilter(L.m),
     });
     order.push(rt.el);
   }
@@ -683,6 +836,8 @@ function syncMediaElements() {
 function syncLayers(force) {
   const T = player.currentTime;
   const playing = player._playing;
+  const f = fxAt(T);
+  if (AE.master) AE.master.gain.setTargetAtTime(f.master, AE.ctx.currentTime, 0.015);
   for (const L of S.layers) {
     const rt = S.files.get(L.m.id);
     if (!rt) continue;
@@ -691,7 +846,7 @@ function syncLayers(force) {
     const active = local >= 0 && local < L.dur - 0.03;
     const visible = local >= 0 && (local < L.dur || L.hold);
     el.style.visibility = visible ? 'visible' : 'hidden';
-    const vol = (L.m.volume ?? 100) / 100;
+    const vol = (L.m.volume ?? 100) / 100 * P.mix.orig / 100 * f.master * f.media;
     el.muted = vol <= 0;
     el.volume = clamp(vol, 0, 1);
     if (active) {
@@ -750,6 +905,7 @@ function frameTick() {
     }
     if (player._playing) {
       syncLayers(false);
+      checkClipAudioDrift();
       player.emit('timeupdate');
     }
   }
@@ -819,7 +975,7 @@ const player = {
   set currentTime(v) {
     v = clamp(Number(v) || 0, 0, S.duration || 0);
     this._t = v;
-    if (this._playing) { this._t0 = v; this._w0 = performance.now(); }
+    if (this._playing) { this._t0 = v; this._w0 = performance.now(); scheduleClipAudio(); }
     syncLayers(true);
     this.emit('timeupdate');
     requestRender();
@@ -830,6 +986,7 @@ const player = {
     this._w0 = performance.now();
     this._playing = true;
     syncLayers(true);
+    scheduleClipAudio();
     this.emit('play');
     return Promise.resolve();
   },
@@ -837,6 +994,7 @@ const player = {
     if (!this._playing) return;
     this._t = this.currentTime;
     this._playing = false;
+    stopClipAudio();
     syncLayers(true);
     this.emit('pause');
   },
@@ -860,6 +1018,104 @@ function seek(t) {
 
 player.addEventListener('play', () => { $('#playBtn').textContent = '⏸'; requestRender(); });
 player.addEventListener('pause', () => { $('#playBtn').textContent = '▶'; requestRender(); });
+
+// =====================================================================
+// 音樂 / 音效的預覽播放（Web Audio，跟著共同時鐘排程）
+// =====================================================================
+const AE = { ctx: null, master: null, nodes: [], anchor: null, audition: null };
+
+function audioCtx() {
+  if (!AE.ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    AE.ctx = new AC();
+    AE.master = AE.ctx.createGain();
+    AE.master.connect(AE.ctx.destination);
+  }
+  if (AE.ctx.state === 'suspended') AE.ctx.resume().catch(() => {});
+  return AE.ctx;
+}
+
+function stopClipAudio() {
+  for (const n of AE.nodes) { try { n.stop(); } catch { /* ignore */ } n.disconnect(); }
+  AE.nodes = [];
+  AE.anchor = null;
+}
+
+/** 音軌在 local 秒（相對於音軌開始）的音量（含淡入淡出，0~2） */
+function clipEnv(a, local) {
+  const dur = a.end - a.start;
+  let f = 1;
+  if (a.fadeIn > 0) f = Math.min(f, local / a.fadeIn);
+  if (a.fadeOut > 0) f = Math.min(f, (dur - local) / a.fadeOut);
+  return clamp(f, 0, 1) * a.volume / 100;
+}
+
+function scheduleClipAudio() {
+  stopClipAudio();
+  if (!player._playing || !P.audio.some(a => clipBuf(a))) return;
+  const ctx = audioCtx();
+  if (!ctx) return;
+  const T = player.currentTime;
+  const now = ctx.currentTime + 0.03;
+  AE.anchor = { ctxT: now, T };
+  for (const a of P.audio) {
+    const buf = clipBuf(a);
+    if (!buf || a.volume <= 0 || T >= a.end) continue;
+    const dur = a.end - a.start;
+    const l0 = Math.max(0, T - a.start);
+    const when = now + Math.max(0, a.start - T);
+    const span = Math.max(0.05, buf.duration - a.in);
+    let pos = a.in + l0;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    if (a.loop) {
+      src.loop = true;
+      src.loopStart = Math.min(a.in, buf.duration - 0.05);
+      src.loopEnd = buf.duration;
+      pos = a.in + (l0 % span);
+    } else if (pos >= buf.duration) continue;
+    const len = a.loop ? dur - l0 : Math.min(dur - l0, buf.duration - pos);
+    if (len <= 0.005) continue;
+    const g = ctx.createGain();
+    // 音量包絡：在每個轉折點之間線性變化
+    g.gain.setValueAtTime(clipEnv(a, l0), when);
+    const pts = [a.fadeIn, dur - a.fadeOut, dur];
+    if (a.fadeIn > 0 && a.fadeOut > 0 && a.fadeIn + a.fadeOut > dur) pts.push(dur * a.fadeIn / (a.fadeIn + a.fadeOut));
+    for (const p of pts.filter(x => x > l0 && x <= l0 + len + 1e-6).sort((x, y) => x - y)) {
+      g.gain.linearRampToValueAtTime(clipEnv(a, Math.min(p, dur - 1e-6)), when + (p - l0));
+    }
+    src.connect(g);
+    g.connect(AE.master);
+    src.start(when, pos);
+    src.stop(when + len);
+    AE.nodes.push(src);
+  }
+}
+
+/** 影片時鐘與音訊時鐘差太多時重新排程 */
+function checkClipAudioDrift() {
+  if (!AE.anchor || !AE.ctx) return;
+  const expected = AE.anchor.T + (AE.ctx.currentTime - AE.anchor.ctxT);
+  if (Math.abs(expected - player.currentTime) > 0.12) scheduleClipAudio();
+}
+
+/** 試聽（素材庫或匯入的音檔），再按一次停止 */
+function audition(buf, key) {
+  const ctx = audioCtx();
+  if (!ctx) return;
+  const was = AE.audition && AE.audition.key;
+  if (AE.audition) { try { AE.audition.src.stop(); } catch { /* ignore */ } AE.audition = null; }
+  renderLibButtons();
+  if (was === key) return;
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(ctx.destination);
+  src.start();
+  src.onended = () => { if (AE.audition && AE.audition.src === src) { AE.audition = null; renderLibButtons(); } };
+  AE.audition = { src, key };
+  renderLibButtons();
+}
 
 // =====================================================================
 // 開啟影片 / 專案
@@ -904,7 +1160,7 @@ async function addMediaFiles(fileList, relinkId = null) {
     if (!m) m = P.media.find(x => !S.files.has(x.id) && x.name === f.name && x.size === f.size)
       || P.media.find(x => !S.files.has(x.id) && x.name === f.name);
     const isNew = !m;
-    if (isNew) m = { id: newId('m'), name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, offset: 0 };
+    if (isNew) m = { id: newId('m'), name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, offset: 0, look: 'none', bright: 100, contrast: 100, sat: 100 };
     try {
       await loadMediaFile(m, f);
     } catch {
@@ -1084,9 +1340,10 @@ function moveMedia(i, j) {
   computeLayers();
   if (P.mode === 'sequence') {
     const after = new Map(S.layers.map(L => [L.m.id, L]));
-    for (const it of [...P.subtitles, ...P.comments, ...P.cuts]) {
+    for (const it of [...P.subtitles, ...P.comments, ...P.cuts, ...P.audio]) {
       const L = [...before.values()].find(x => it.start >= x.start - 1e-6 && it.start < x.start + x.dur);
       if (!L || !after.has(L.m.id)) continue;
+      if (P.audio.includes(it) && it.end > L.start + L.dur + 1e-6) continue; // 跨越多支影片的配樂不移動
       const d = after.get(L.m.id).start - L.start;
       it.start += d;
       it.end += d;
@@ -1111,7 +1368,8 @@ function removeMedia(id) {
     P.subtitles = P.subtitles.filter(keep);
     P.comments = P.comments.filter(keep);
     P.cuts = P.cuts.filter(keep);
-    for (const it of [...P.subtitles, ...P.comments, ...P.cuts]) {
+    P.audio = P.audio.filter(it => keep(it) || it.end > b + 1e-6);
+    for (const it of [...P.subtitles, ...P.comments, ...P.cuts, ...P.audio]) {
       if (it.start >= b) { it.start -= b - a; it.end -= b - a; }
       else if (it.end > a) it.end = Math.max(it.start + MIN_LEN, it.end - Math.min(it.end, b) + a);
     }
@@ -1191,6 +1449,415 @@ $('#gridGap').addEventListener('input', e => {
 $('#gridBg').addEventListener('input', e => { P.grid.bg = e.target.value; syncMediaElements(); commitSoon(); });
 $('#canvasPreset').addEventListener('change', e => { P.canvas.preset = e.target.value; afterMediaChange(); });
 $('#addMediaBtn').addEventListener('click', () => $('#videoInput').click());
+
+// =====================================================================
+// 音樂 / 音效：資料、匯入、內建素材庫
+// =====================================================================
+const SOUNDS = window.MLSUB_SOUNDS || { list: [], render: () => Promise.reject(new Error('sounds.js missing')) };
+const AUDIO_FILE_RE = /\.(mp3|wav|m4a|aac|ogg|oga|opus|flac|weba|wma|aif|aiff)$/i;
+const isAudioFile = f => f.type.startsWith('audio/') || AUDIO_FILE_RE.test(f.name);
+const audioCache = new Map();       // 'f:名稱|大小' 或 'g:內建代碼' → { buffer, peaks, peaksMax }
+const genPending = new Set();
+const clipKey = a => a.src === 'gen' ? 'g:' + a.gen : 'f:' + a.name + '|' + a.size;
+const clipBuf = a => (audioCache.get(clipKey(a)) || {}).buffer || null;
+const missingAudio = () => P.audio.filter(a => a.src === 'file' && !audioCache.has(clipKey(a)));
+
+function bufferPeaks(buf) {
+  const n = Math.ceil(buf.duration * WAVE_RATE) + 1;
+  const peaks = new Float32Array(n);
+  const step = buf.sampleRate / WAVE_RATE;
+  for (let ch = 0; ch < Math.min(2, buf.numberOfChannels); ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < d.length; i += 2) {
+      const v = Math.abs(d[i]);
+      const k = Math.floor(i / step);
+      if (v > peaks[k]) peaks[k] = v;
+    }
+  }
+  return { peaks, peaksMax: percentileMax(peaks) };
+}
+
+function cacheBuffer(key, buffer) {
+  audioCache.set(key, Object.assign({ buffer }, bufferPeaks(buffer)));
+}
+
+/** 解碼成 48kHz 的 AudioBuffer；瀏覽器不支援的格式再用 Mediabunny 試一次 */
+async function decodeAudioFile(file) {
+  try {
+    const oc = new OfflineAudioContext(2, 1, 48000);
+    return await oc.decodeAudioData(await file.arrayBuffer());
+  } catch (err) {
+    if (!MB) throw err;
+    const input = new MB.Input({ source: new MB.BlobSource(file), formats: MB.ALL_FORMATS });
+    const track = await input.getPrimaryAudioTrack();
+    if (!track || !(await track.canDecode())) throw new Error('找不到可以解碼的聲音');
+    const chunks = [[], []];
+    let rate = track.sampleRate, total = 0;
+    for await (const smp of new MB.AudioSampleSink(track).samples()) {
+      rate = smp.sampleRate;
+      const n = smp.numberOfFrames;
+      for (let ch = 0; ch < 2; ch++) {
+        const d = new Float32Array(n);
+        smp.copyTo(d, { planeIndex: Math.min(ch, smp.numberOfChannels - 1), format: 'f32-planar' });
+        chunks[ch].push(d);
+      }
+      total += n;
+      smp.close();
+    }
+    if (!total) throw new Error('沒有聲音');
+    const outLen = Math.max(1, Math.round(total * 48000 / rate));
+    const buf = new AudioBuffer({ numberOfChannels: 2, length: outLen, sampleRate: 48000 });
+    for (let ch = 0; ch < 2; ch++) {
+      const src = new Float32Array(total);
+      let o = 0;
+      for (const c of chunks[ch]) { src.set(c, o); o += c.length; }
+      const dst = buf.getChannelData(ch);
+      const k = rate / 48000;
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * k, i0 = Math.floor(pos), i1 = Math.min(total - 1, i0 + 1);
+        dst[i] = src[i0] + (src[i1] - src[i0]) * (pos - i0);
+      }
+    }
+    return buf;
+  }
+}
+
+function newClip(fields) {
+  const start = clamp(player.currentTime >= S.duration - 0.5 ? 0 : player.currentTime, 0, S.duration);
+  const c = Object.assign({ id: newId('a'), in: 0, volume: 100, fadeIn: 0, fadeOut: 0, loop: false, start }, fields);
+  if (c.end == null) c.end = Math.min(S.duration, start + (c.loop ? S.duration : c.srcDur));
+  if (c.end - c.start < MIN_LEN) { c.start = 0; c.end = Math.min(S.duration, c.loop ? S.duration : c.srcDur); }
+  return c;
+}
+
+/** 匯入音樂 / 音檔（也可以是影片檔，只取聲音）。已在專案中但尚未開啟的會自動對應 */
+async function addAudioFiles(fileList) {
+  const files = Array.from(fileList);
+  if (!files.length) return;
+  if (!ready()) return toast('請先加入影片，再加入音樂');
+  commit();
+  let added = 0, relinked = 0;
+  for (const f of files) {
+    const key = 'f:' + f.name + '|' + f.size;
+    if (!audioCache.has(key)) {
+      toast(`讀取「${f.name}」…`);
+      try {
+        cacheBuffer(key, await decodeAudioFile(f));
+      } catch (err) {
+        console.warn(err);
+        toast(`無法讀取「${f.name}」的聲音：瀏覽器不支援這個格式，建議轉成 MP3 或 WAV。`, true);
+        continue;
+      }
+    }
+    const waiting = P.audio.filter(a => clipKey(a) === key);
+    if (waiting.length && S.relinkAudio) { relinked += waiting.length; continue; }
+    const buf = audioCache.get(key).buffer;
+    const longer = buf.duration > S.duration - player.currentTime;
+    const c = newClip({ src: 'file', name: f.name, size: f.size, srcDur: buf.duration, fadeOut: longer ? 2 : 0 });
+    P.audio.push(c);
+    S.sel = { kind: 'aud', id: c.id };
+    added++;
+  }
+  S.relinkAudio = false;
+  sortItems();
+  afterAudioChange();
+  showTab('audio');
+  if (added) toast(`已加入 ${added} 個音軌` + (relinked ? `，重新連結 ${relinked} 個` : ''));
+  else if (relinked) toast(`已重新連結 ${relinked} 個音軌`);
+}
+
+async function genBuffer(key) {
+  const ck = 'g:' + key;
+  if (audioCache.has(ck)) return audioCache.get(ck).buffer;
+  const buf = await SOUNDS.render(key);
+  cacheBuffer(ck, buf);
+  return buf;
+}
+
+/** 專案中用到的內建素材在背景產生 */
+function ensureGenBuffers() {
+  for (const a of P.audio) {
+    if (a.src !== 'gen' || audioCache.has('g:' + a.gen) || genPending.has(a.gen)) continue;
+    genPending.add(a.gen);
+    genBuffer(a.gen).catch(err => console.warn(err)).finally(() => {
+      genPending.delete(a.gen);
+      drawWave();
+      if (player._playing) scheduleClipAudio();
+    });
+  }
+}
+
+async function addGenSound(key) {
+  if (!ready()) return toast('請先加入影片');
+  const def = SOUNDS.list.find(x => x.key === key);
+  if (!def) return;
+  if (!audioCache.has('g:' + key)) toast(`產生「${def.label}」中…`);
+  let buf;
+  try { buf = await genBuffer(key); } catch (err) { console.error(err); return toast('產生音效失敗：' + err.message, true); }
+  commit();
+  const bgm = def.kind === 'bgm';
+  const c = newClip({
+    src: 'gen', gen: key, name: def.label, size: 0, srcDur: buf.duration,
+    loop: bgm, volume: bgm ? 50 : 100, fadeIn: bgm ? 1 : 0, fadeOut: bgm ? 2 : 0,
+  });
+  if (bgm) { c.start = 0; c.end = S.duration; }
+  P.audio.push(c);
+  sortItems();
+  S.sel = { kind: 'aud', id: c.id };
+  afterAudioChange();
+  toast(bgm ? `已加入配樂「${def.label}」，從頭循環到結尾（音量 50%）` : `已在 ${fmtTime(c.start)} 加入音效「${def.label}」`);
+}
+
+function afterAudioChange() {
+  commit();
+  renderAudioPanel();
+  renderTimeline();
+  if (player._playing) scheduleClipAudio();
+}
+
+// ---------- 音訊分頁 ----------
+function renderLibButtons() {
+  const playing = AE.audition && AE.audition.key;
+  for (const b of $$('.lib-item [data-prev]')) {
+    const on = playing === b.dataset.prev;
+    b.textContent = on ? '■' : '▶';
+    b.classList.toggle('on', on);
+  }
+}
+
+function renderAudioLibrary() {
+  const item = it => `<div class="lib-item" title="${escapeHtml(it.desc || '')}">
+    <button data-prev="${it.key}" title="試聽">▶</button>
+    <span class="lib-name">${escapeHtml(it.label)}${it.desc ? `<small>${escapeHtml(it.desc)}</small>` : ''}</span>
+    <span class="muted mono">${it.dur.toFixed(it.dur < 10 ? 1 : 0)}s</span>
+    <button data-add="${it.key}">＋ 加入</button></div>`;
+  $('#libBgm').innerHTML = SOUNDS.list.filter(x => x.kind === 'bgm').map(item).join('');
+  $('#libSfx').innerHTML = SOUNDS.list.filter(x => x.kind === 'sfx').map(item).join('');
+}
+
+function renderAudioPanel() {
+  const ov = $('#origVol');
+  ov.value = P.mix.orig;
+  ov.nextElementSibling.textContent = P.mix.orig + '%';
+  $('#muteOrigBtn').textContent = P.mix.orig > 0 ? '🔇 原音全部靜音' : '🔊 恢復原音';
+
+  const it = S.sel && S.sel.kind === 'aud' ? selectedItem() : null;
+  $('#audEditor').innerHTML = it ? editorHtml('aud', it)
+    : `<p class="hint empty-hint">${P.audio.length ? '點選下方清單或時間軸「音樂」列的方塊來調整。' : '還沒有音樂或音效。'}</p>`;
+  const miss = missingAudio();
+  $('#audMissing').hidden = !miss.length;
+  $('#audMissing').innerHTML = miss.length
+    ? `⚠ 尚未開啟的音檔：${[...new Set(miss.map(a => a.name))].map(escapeHtml).join('、')} <button id="relinkAudioBtn">開啟檔案</button>` : '';
+  $('#audList').innerHTML = P.audio.map((a, i) => {
+    const isSel = S.sel && S.sel.kind === 'aud' && S.sel.id === a.id;
+    const missing = a.src === 'file' && !audioCache.has(clipKey(a));
+    return `<li data-kind="aud" data-id="${a.id}" class="${isSel ? 'sel' : ''}">
+      <span class="t">${i + 1}<br>${fmtTime(a.start)}</span>
+      <span class="x">${missing ? '⚠ ' : a.src === 'gen' ? '♪ ' : '🎵 '}${escapeHtml(a.name)}${a.loop ? ' 🔁' : ''}</span>
+      <span class="miss">${a.volume}%・${(a.end - a.start).toFixed(1)}s</span></li>`;
+  }).join('');
+}
+
+$('#tab-audio').addEventListener('click', e => {
+  const prev = e.target.closest('[data-prev]');
+  if (prev) {
+    const key = prev.dataset.prev;
+    genBuffer(key).then(buf => audition(buf, key)).catch(err => toast('產生音效失敗：' + err.message, true));
+    return;
+  }
+  const add = e.target.closest('[data-add]');
+  if (add) return addGenSound(add.dataset.add);
+  if (e.target.closest('#relinkAudioBtn')) { S.relinkAudio = true; $('#audioInput').click(); return; }
+  const li = e.target.closest('#audList li');
+  if (li) {
+    const a = findItem('aud', li.dataset.id);
+    select('aud', li.dataset.id, { seek: false });
+    if (a) seek(a.start + 0.001);
+  }
+});
+$('#origVol').addEventListener('input', e => {
+  P.mix.orig = parseInt(e.target.value, 10);
+  e.target.nextElementSibling.textContent = P.mix.orig + '%';
+  $('#muteOrigBtn').textContent = P.mix.orig > 0 ? '🔇 原音全部靜音' : '🔊 恢復原音';
+  syncLayers(false);
+  drawWave();
+  commitSoon();
+});
+$('#muteOrigBtn').addEventListener('click', () => {
+  P.mix.orig = P.mix.orig > 0 ? 0 : 100;
+  commit();
+  renderAudioPanel();
+  syncLayers(false);
+  drawWave();
+});
+$('#addAudioBtn').addEventListener('click', () => $('#audioInput').click());
+$('#audioInput').addEventListener('change', e => { addAudioFiles(e.target.files); e.target.value = ''; });
+
+// =====================================================================
+// 特效分頁：淡入淡出、轉場、濾鏡
+// =====================================================================
+function renderFxPanel() {
+  for (const el of $$('[data-fx]')) {
+    el.value = P.fx[el.dataset.fx];
+    const out = el.nextElementSibling;
+    if (out && out.tagName === 'OUTPUT') out.textContent = P.fx[el.dataset.fx] + ' 秒';
+  }
+  const seq = P.mode === 'sequence';
+  $('#transBox').classList.toggle('disabled', !seq || P.media.length < 2);
+  $('#transHint').textContent = !seq ? '轉場只用在「前後接續」模式。' : P.media.length < 2 ? '加入兩支以上的影片才會有轉場。' : '';
+  $('#lookList').innerHTML = P.media.length ? P.media.map((m, i) => `<div class="media-card look-card" data-id="${m.id}">
+      <div class="mc-head"><span class="mc-idx">${i + 1}</span><span class="mc-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span></div>
+      <div class="mc-row"><span class="muted">濾鏡</span><select data-l="look">${LOOKS.map(([k, l]) => `<option value="${k}"${m.look === k ? ' selected' : ''}>${l}</option>`).join('')}</select>
+        ${P.media.length > 1 ? '<button data-l="all" title="把這支影片的濾鏡與調整套用到所有影片">套用到全部</button>' : ''}</div>
+      ${[['bright', '亮度'], ['contrast', '對比'], ['sat', '飽和度']].map(([k, l]) =>
+        `<div class="mc-row"><span class="muted">${l}</span><div class="range"><input type="range" data-l="${k}" min="50" max="150" step="1" value="${m[k]}"><output>${m[k]}%</output></div></div>`).join('')}
+    </div>`).join('') : '<p class="hint">加入影片後可以為每支影片套用濾鏡。</p>';
+}
+
+$('#tab-fx').addEventListener('input', e => {
+  const el = e.target;
+  if (el.dataset.fx) {
+    const k = el.dataset.fx;
+    P.fx[k] = el.tagName === 'SELECT' ? el.value : parseFloat(el.value);
+    const out = el.nextElementSibling;
+    if (out && out.tagName === 'OUTPUT') out.textContent = P.fx[k] + ' 秒';
+    syncLayers(false);
+    requestRender();
+    commitSoon();
+    return;
+  }
+  const card = el.closest('.look-card');
+  const m = card && P.media.find(x => x.id === card.dataset.id);
+  if (!m || !el.dataset.l) return;
+  if (el.dataset.l === 'look') m.look = el.value;
+  else {
+    m[el.dataset.l] = parseInt(el.value, 10);
+    el.nextElementSibling.textContent = m[el.dataset.l] + '%';
+  }
+  syncMediaElements();
+  commitSoon();
+});
+$('#tab-fx').addEventListener('click', e => {
+  const b = e.target.closest('button[data-l="all"]');
+  if (!b) return;
+  const m = P.media.find(x => x.id === b.closest('.look-card').dataset.id);
+  if (!m) return;
+  for (const o of P.media) Object.assign(o, { look: m.look, bright: m.bright, contrast: m.contrast, sat: m.sat });
+  commit();
+  syncMediaElements();
+  renderFxPanel();
+  toast('已套用到所有影片');
+});
+
+// =====================================================================
+// 字型：匯入的字型存在這台電腦的瀏覽器（IndexedDB），下次開啟還在
+// =====================================================================
+const fontDB = {
+  open() {
+    if (!this._p) {
+      this._p = new Promise((res, rej) => {
+        const r = indexedDB.open('mlsub-editor', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('fonts', { keyPath: 'family' });
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+    }
+    return this._p;
+  },
+  async tx(mode, fn) {
+    const db = await this.open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('fonts', mode);
+      const req = fn(t.objectStore('fonts'));
+      t.oncomplete = () => res(req && req.result);
+      t.onerror = () => rej(t.error);
+    });
+  },
+  all() { return this.tx('readonly', st => st.getAll()); },
+  put(rec) { return this.tx('readwrite', st => st.put(rec)); },
+  del(family) { return this.tx('readwrite', st => st.delete(family)); },
+};
+
+async function registerFont(family, data) {
+  const ff = new FontFace(family, data);
+  await ff.load();
+  const old = userFonts.get(family);
+  if (old) document.fonts.delete(old);
+  document.fonts.add(ff);
+  userFonts.set(family, ff);
+}
+
+async function loadStoredFonts() {
+  try {
+    for (const rec of await fontDB.all() || []) await registerFont(rec.family, rec.data).catch(() => {});
+  } catch { /* IndexedDB 無法使用 */ }
+  renderFontUI();
+  requestRender();
+}
+
+async function importFontFiles(fileList) {
+  let last = null;
+  for (const f of Array.from(fileList)) {
+    const family = f.name.replace(/\.(ttf|otf|woff2?)$/i, '').trim() || 'MyFont';
+    const data = await f.arrayBuffer();
+    try {
+      await registerFont(family, data);
+    } catch {
+      toast(`無法讀取字型「${f.name}」，請使用 TTF、OTF 或 WOFF 檔。`, true);
+      continue;
+    }
+    last = family;
+    try { await fontDB.put({ family, name: f.name, data }); }
+    catch { toast('字型只在這次開啟時有效（瀏覽器不允許儲存）', true); }
+  }
+  if (!last) return;
+  renderFontUI();
+  requestRender();
+  toast(`已匯入字型「${last}」，可在下方選單選用`);
+}
+
+function fontOptions(cur, withInherit) {
+  cur = cur || '';
+  const opt = (v, l) => `<option value="${escapeHtml(v)}"${v === cur ? ' selected' : ''}>${escapeHtml(l)}</option>`;
+  let h = withInherit ? opt('', `依樣式設定（${fontInfo(P.style.cmt.font).label}）`) : '';
+  h += `<optgroup label="內建（使用電腦已安裝的字型）">` + FONT_PRESETS.map(([k, l]) => opt(k, l)).join('') + '</optgroup>';
+  if (userFonts.size) h += `<optgroup label="已匯入">` + [...userFonts.keys()].map(f => opt('u:' + f, f)).join('') + '</optgroup>';
+  if (cur.startsWith('u:') && !userFonts.has(cur.slice(2))) h += opt(cur, `⚠ ${cur.slice(2)}（尚未匯入）`);
+  return h;
+}
+
+function renderFontUI() {
+  for (const k of ['sub', 'cmt']) {
+    const sel = $(`select[data-style="${k}.font"]`);
+    sel.innerHTML = fontOptions(P.style[k].font, false);
+    sel.value = P.style[k].font;
+    const prev = $(`#fontPrev-${k}`);
+    const f = fontInfo(P.style[k].font);
+    prev.style.fontFamily = f.stack;
+    prev.style.fontWeight = f.weight || 700;
+  }
+  $('#userFontList').innerHTML = [...userFonts.keys()].map(f =>
+    `<li><span style="font-family:&quot;${escapeHtml(f)}&quot;">${escapeHtml(f)}　字幕 Aa 123</span><button data-delfont="${escapeHtml(f)}" class="danger" title="從這台電腦移除">✕</button></li>`).join('');
+  const missing = [P.style.sub.font, P.style.cmt.font, ...P.comments.map(c => c.font)]
+    .filter(k => k && k.startsWith('u:') && !userFonts.has(k.slice(2)));
+  $('#fontMissing').hidden = !missing.length;
+  $('#fontMissing').textContent = missing.length ? `⚠ 專案使用的字型尚未匯入：${[...new Set(missing.map(k => k.slice(2)))].join('、')}（目前以預設黑體顯示）` : '';
+}
+
+$('#importFontBtn').addEventListener('click', () => $('#fontInput').click());
+$('#fontInput').addEventListener('change', e => { importFontFiles(e.target.files); e.target.value = ''; });
+$('#userFontList').addEventListener('click', async e => {
+  const b = e.target.closest('[data-delfont]');
+  if (!b) return;
+  const fam = b.dataset.delfont;
+  if (!confirm(`要從這台電腦移除字型「${fam}」嗎？`)) return;
+  const ff = userFonts.get(fam);
+  if (ff) document.fonts.delete(ff);
+  userFonts.delete(fam);
+  try { await fontDB.del(fam); } catch { /* ignore */ }
+  renderFontUI();
+  requestRender();
+});
 
 // =====================================================================
 // 音量波形（背景計算，每支影片各算一次，畫的時候依時間軸位置合成）
@@ -1287,6 +1954,7 @@ function renderTimeline() {
   tlInner.style.width = width + 'px';
 
   const rows = [
+    ['rowAud', 'aud', P.audio],
     ['rowCut', 'cut', P.cuts],
     ['rowSub', 'sub', P.subtitles],
     ['rowCmt', 'cmt', P.comments],
@@ -1304,7 +1972,12 @@ function renderTimeline() {
       const isSel = S.sel && S.sel.kind === kind && S.sel.id === it.id;
       let label, cls = '';
       if (kind === 'cut') label = '✂ 剪掉 ' + (it.end - it.start).toFixed(1) + 's';
-      else {
+      else if (kind === 'aud') {
+        const missing = it.src === 'file' && !audioCache.has(clipKey(it));
+        label = (missing ? '⚠ ' : it.src === 'gen' ? '♪ ' : '🎵 ') + it.name + (it.loop ? ' 🔁' : '') + (it.volume !== 100 ? ` ${it.volume}%` : '');
+        if (missing) cls += ' missing';
+        if (it.src === 'gen' && SOUNDS.list.find(x => x.key === it.gen)?.kind === 'sfx') cls += ' sfx';
+      } else {
         label = itemText(it, P.display.primary) || P.languages.map(l => itemText(it, l.code)).find(Boolean) || '';
         if (!label) { label = '（空白）'; cls += ' empty'; }
         if (missingLangs(it).length && P.languages.length > 1) cls += ' incomplete';
@@ -1397,7 +2070,8 @@ function drawRuler() {
 function drawWave() {
   const { ctx, w, h } = sizeStickyCanvas(waveCanvas, 40);
   const items = S.layers.map(L => ({ L, rt: S.files.get(L.m.id) })).filter(x => x.rt && x.rt.peaks);
-  if (!items.length) {
+  const clips = P.audio.map(a => ({ a, c: audioCache.get(clipKey(a)) })).filter(x => x.c && x.a.volume > 0);
+  if (!items.length && !clips.length) {
     ctx.fillStyle = '#4a5163';
     ctx.font = '12px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
@@ -1406,16 +2080,27 @@ function drawWave() {
     else if (ready()) ctx.fillText('（沒有聲音軌或無法分析）', 8, h / 2);
     return;
   }
-  const gmax = Math.max(...items.map(x => x.rt.peaksMax));
+  const gmax = Math.max(0.01, ...items.map(x => x.rt.peaksMax), ...clips.map(x => x.c.peaksMax));
   const sl = tlScroll.scrollLeft;
-  ctx.fillStyle = '#5b8def';
   const mid = h / 2;
+  const orig = P.mix.orig / 100;
   for (let x = 0; x < w; x++) {
     const t0 = xToTime(sl + x), t1 = xToTime(sl + x + 1);
     if (t0 > S.duration) break;
-    let m = 0;
+    let m = 0, mc = 0;
+    for (const { a, c } of clips) {
+      if (t1 <= a.start || t0 >= a.end) continue;
+      const p = c.peaks, span = Math.max(1, p.length - Math.floor(a.in * WAVE_RATE));
+      const l0 = Math.max(0, t0 - a.start), l1 = Math.min(a.end - a.start, t1 - a.start);
+      const env = Math.max(clipEnv(a, l0), clipEnv(a, l1));
+      for (let k = Math.floor(l0 * WAVE_RATE); k <= Math.floor(l1 * WAVE_RATE); k++) {
+        let idx = a.loop ? k % span : k;
+        idx += Math.floor(a.in * WAVE_RATE);
+        if (idx < p.length && p[idx] * env > mc) mc = p[idx] * env;
+      }
+    }
     for (const { L, rt } of items) {
-      const vol = (L.m.volume ?? 100) / 100;
+      const vol = (L.m.volume ?? 100) / 100 * orig;
       if (!vol) continue;
       const p = rt.peaks;
       let a = Math.floor((t0 - L.start) * WAVE_RATE);
@@ -1425,7 +2110,11 @@ function drawWave() {
       for (let i = a; i < b; i++) { const v = p[i] * vol; if (v > m) m = v; }
     }
     const v = Math.min(1, Math.sqrt(m / gmax)) * (mid - 2);
+    ctx.fillStyle = '#5b8def';
     if (v > 0.3) ctx.fillRect(x, mid - v, 1, v * 2);
+    const vc = Math.min(1, Math.sqrt(mc / gmax)) * (mid - 2);
+    ctx.fillStyle = 'rgba(52,211,153,0.75)';
+    if (vc > 0.3) ctx.fillRect(x, mid - vc, 1, vc * 2);
   }
 }
 
@@ -1497,7 +2186,7 @@ tlInner.addEventListener('pointerdown', e => {
     const br = blk.getBoundingClientRect();
     const edge = Math.min(8, br.width / 4);
     const mode = e.clientX - br.left < edge ? 'l' : br.right - e.clientX < edge ? 'r' : 'm';
-    tlDrag = { kind, id, mode, x0: x, s0: it.start, e0: it.end, moved: false };
+    tlDrag = { kind, id, mode, x0: x, s0: it.start, e0: it.end, in0: it.in || 0, moved: false };
   } else {
     tlDrag = { mode: 'seek' };
     seek(xToTime(x));
@@ -1546,9 +2235,15 @@ tlInner.addEventListener('pointermove', e => {
     it.start = s; it.end = s + len;
   } else if (tlDrag.mode === 'l') {
     it.start = clamp(snap(tlDrag.s0 + dt), 0, it.end - MIN_LEN);
+    if (tlDrag.kind === 'aud') {
+      // 拖左邊緣 = 裁掉音檔開頭（聲音內容不跟著移動）
+      if (!it.loop) it.start = Math.max(it.start, tlDrag.s0 - tlDrag.in0);
+      it.in = Math.max(0, tlDrag.in0 + it.start - tlDrag.s0);
+    }
   } else {
     it.end = clamp(snap(tlDrag.e0 + dt), it.start + MIN_LEN, S.duration);
   }
+  if (tlDrag.kind === 'aud') clampClip(it);
   renderTimeline();
   updateEditorTimes();
   requestRender();
@@ -1560,6 +2255,7 @@ tlInner.addEventListener('pointerup', () => {
     sortItems();
     commit();
     renderAll();
+    if (tlDrag.kind === 'aud' && player._playing) scheduleClipAudio();
   }
   tlDrag = null;
 });
@@ -1582,6 +2278,7 @@ function select(kind, id, { seek: doSeek = true, focus = false } = {}) {
   const it = selectedItem();
   if (it && doSeek && (player.currentTime < it.start || player.currentTime >= it.end)) seek(it.start + 0.001);
   if (kind === 'sub' || kind === 'cmt') showTab(kind);
+  if (kind === 'aud') showTab('audio');
   if (changed) renderEditor();
   renderLists();
   renderTimeline();
@@ -1642,12 +2339,13 @@ function deleteSelected() {
   const it = selectedItem();
   if (!it) return;
   const kind = S.sel.kind;
-  const arr = kind === 'sub' ? P.subtitles : kind === 'cmt' ? P.comments : P.cuts;
+  const arr = itemsOf(kind);
   const i = arr.indexOf(it);
   arr.splice(i, 1);
   commit();
   const nxt = arr[Math.min(i, arr.length - 1)];
   S.sel = null;
+  if (kind === 'aud' && player._playing) scheduleClipAudio();
   if (nxt && kind !== 'cut') select(kind, nxt.id, { seek: false });
   else renderAll();
 }
@@ -1663,8 +2361,10 @@ function setSelectedEdge(which) {
     it.end = clamp(t, 0, S.duration);
     if (it.end - it.start < MIN_LEN) it.start = Math.max(0, it.end - MIN_LEN);
   }
+  if (S.sel.kind === 'aud') clampClip(it);
   sortItems();
   commit();
+  if (S.sel.kind === 'aud') { renderAudioPanel(); if (player._playing) scheduleClipAudio(); }
   renderTimeline();
   updateEditorTimes();
   renderLists();
@@ -1745,18 +2445,41 @@ function renderEditor() {
     $('#subEditor').innerHTML = editorHtml('cut', it);
     showTab('sub');
   }
+  renderAudioPanel();
+}
+
+/** 不循環的音軌不能超過音檔本身的長度 */
+function clampClip(a) {
+  a.in = clamp(a.in || 0, 0, Math.max(0, a.srcDur - MIN_LEN));
+  a.start = clamp(a.start, 0, Math.max(0, S.duration - MIN_LEN));
+  let maxEnd = S.duration;
+  if (!a.loop) maxEnd = Math.min(maxEnd, a.start + a.srcDur - a.in);
+  a.end = clamp(a.end, a.start + MIN_LEN, Math.max(a.start + MIN_LEN, maxEnd));
 }
 
 function editorHtml(kind, it) {
-  const idx = (kind === 'sub' ? P.subtitles : kind === 'cmt' ? P.comments : P.cuts).indexOf(it) + 1;
-  const title = kind === 'sub' ? `字幕 #${idx}` : kind === 'cmt' ? `註解 #${idx}` : `剪掉的片段 #${idx}`;
+  const idx = itemsOf(kind).indexOf(it) + 1;
+  const title = kind === 'sub' ? `字幕 #${idx}` : kind === 'cmt' ? `註解 #${idx}` : kind === 'aud' ? `${it.src === 'gen' ? '♪' : '🎵'} ${escapeHtml(it.name)}` : `剪掉的片段 #${idx}`;
   let h = `<div class="ec-head"><span>${title}</span><span class="spacer"></span>
     <span class="muted mono" data-f="len">${(it.end - it.start).toFixed(2)}s</span></div>
     <div class="time-row">
       <span class="muted">開始</span><input data-f="start" value="${fmtTime(it.start)}"><button data-a="setStart" title="設為目前位置 ([)">⤓ 目前</button>
       <span class="muted">結束</span><input data-f="end" value="${fmtTime(it.end)}"><button data-a="setEnd" title="設為目前位置 (])">⤓ 目前</button>
     </div>`;
-  if (kind !== 'cut') {
+  if (kind === 'aud') {
+    const missing = it.src === 'file' && !audioCache.has(clipKey(it));
+    const range = (f, l, min, max, step, unit) => `<label>${l}</label><div class="range"><input type="range" data-f="${f}" min="${min}" max="${max}" step="${step}" value="${it[f]}"><output>${it[f]}${unit}</output></div>`;
+    h += (missing ? `<div class="mc-warn">⚠ 尚未開啟音檔「${escapeHtml(it.name)}」<button data-a="relinkAudio">開啟檔案</button></div>` : '') +
+      `<div class="form-grid" style="margin-bottom:10px">
+      ${range('volume', '音量', 0, 200, 5, '%')}
+      ${range('fadeIn', '淡入', 0, 5, 0.1, ' 秒')}
+      ${range('fadeOut', '淡出', 0, 5, 0.1, ' 秒')}
+      <label>從音檔第</label><div class="inline-row"><input data-f="in" class="mono" size="9" value="${fmtTime(it.in)}"><span class="muted">開始播（音檔全長 ${it.srcDur.toFixed(1)} 秒）</span></div>
+      <label>循環</label><label class="inline"><input type="checkbox" data-f="loop"${it.loop ? ' checked' : ''}> 播完自動從頭重複</label>
+      <label></label><div class="inline-row"><button type="button" data-a="toEnd">⇥ 延長到影片結尾</button><button type="button" data-a="fromStart">⇤ 從影片開頭</button></div>
+    </div>`;
+  }
+  if (kind === 'sub' || kind === 'cmt') {
     for (const l of P.languages) {
       h += `<div class="lang-field"><label><span>${escapeHtml(l.name)}</span><span class="mono">${escapeHtml(l.code)}</span></label>
         <textarea data-lang="${escapeHtml(l.code)}" rows="2" dir="${RTL_RE.test(l.code) ? 'rtl' : 'auto'}">${escapeHtml(itemText(it, l.code))}</textarea></div>`;
@@ -1767,6 +2490,8 @@ function editorHtml(kind, it) {
       <label>配色</label><select data-f="theme">${Object.entries(COMMENT_THEMES).map(([k, v]) => `<option value="${k}"${it.theme === k ? ' selected' : ''}>${v.label}</option>`).join('')}</select>
       <label>大小</label><div class="range"><input type="range" data-f="size" min="0.5" max="2.5" step="0.05" value="${it.size}"><output>${Math.round(it.size * 100)}%</output></div>
       <label>最大寬度</label><div class="range"><input type="range" data-f="w" min="0.15" max="0.95" step="0.01" value="${it.w}"><output>${Math.round(it.w * 100)}%</output></div>
+      <label>出場動畫</label><select data-f="anim">${COMMENT_ANIMS.map(([k, l]) => `<option value="${k}"${(it.anim || '') === k ? ' selected' : ''}>${l}</option>`).join('')}</select>
+      <label>字型</label><select data-f="font">${fontOptions(it.font, true)}</select>
       <label>位置</label><div class="inline-row">
         <button type="button" data-a="pos" data-x="0.5" data-y="0.15">上方</button>
         <button type="button" data-a="pos" data-x="0.5" data-y="0.5">中央</button>
@@ -1785,7 +2510,7 @@ function editorHtml(kind, it) {
 function updateEditorTimes() {
   const it = selectedItem();
   if (!it) return;
-  for (const card of [$('#subEditor'), $('#cmtEditor')]) {
+  for (const card of [$('#subEditor'), $('#cmtEditor'), $('#audEditor')]) {
     const s = card.querySelector('[data-f="start"]');
     if (!s) continue;
     if (document.activeElement !== s) s.value = fmtTime(it.start);
@@ -1810,20 +2535,38 @@ function bindEditor(card) {
       el.nextElementSibling.textContent = Math.round(it[el.dataset.f] * 100) + '%';
       requestRender();
       commitSoon();
-    } else if (el.dataset.f === 'theme') {
-      it.theme = el.value;
+    } else if (el.dataset.f === 'theme' || el.dataset.f === 'anim' || el.dataset.f === 'font') {
+      it[el.dataset.f] = el.value;
       commit();
+      if (el.dataset.f === 'font') renderFontUI();
       requestRender();
+    } else if (['volume', 'fadeIn', 'fadeOut'].includes(el.dataset.f)) {
+      it[el.dataset.f] = parseFloat(el.value);
+      el.nextElementSibling.textContent = it[el.dataset.f] + (el.dataset.f === 'volume' ? '%' : ' 秒');
+      if (player._playing) scheduleClipAudio();
+      drawWave();
+      commitSoon();
+    } else if (el.dataset.f === 'loop') {
+      it.loop = el.checked;
+      clampClip(it);
+      afterAudioChange();
+      updateEditorTimes();
     }
   });
   card.addEventListener('change', e => {
     const it = selectedItem();
     const el = e.target;
-    if (!it || (el.dataset.f !== 'start' && el.dataset.f !== 'end')) return;
+    if (!it || !['start', 'end', 'in'].includes(el.dataset.f)) return;
     const t = parseTime(el.value);
     if (!Number.isFinite(t)) { el.value = fmtTime(it[el.dataset.f]); return toast('時間格式例如 01:23.500', true); }
-    if (el.dataset.f === 'start') it.start = clamp(t, 0, it.end - MIN_LEN);
+    if (el.dataset.f === 'in') it.in = t;
+    else if (el.dataset.f === 'start') it.start = clamp(t, 0, it.end - MIN_LEN);
     else it.end = clamp(t, it.start + MIN_LEN, S.duration);
+    if (S.sel.kind === 'aud') {
+      clampClip(it);
+      el.value = fmtTime(it[el.dataset.f]);
+      afterAudioChange();
+    }
     sortItems();
     commit();
     updateEditorTimes();
@@ -1846,6 +2589,25 @@ function bindEditor(card) {
       case 'pos':
         it.x = parseFloat(b.dataset.x); it.y = parseFloat(b.dataset.y);
         commit(); requestRender(); break;
+      case 'toEnd': {
+        const len = it.end - it.start;
+        it.end = S.duration;
+        if (!it.loop && it.start + it.srcDur - it.in < S.duration) it.loop = true;
+        clampClip(it);
+        afterAudioChange();
+        if (it.end - it.start > len + 0.01) toast(it.loop ? '已延長到影片結尾（循環播放）' : '已延長到影片結尾');
+        break;
+      }
+      case 'fromStart': {
+        const len = it.end - it.start;
+        it.start = 0;
+        it.end = len;
+        clampClip(it);
+        sortItems();
+        afterAudioChange();
+        break;
+      }
+      case 'relinkAudio': S.relinkAudio = true; $('#audioInput').click(); break;
     }
   });
   card.addEventListener('keydown', e => {
@@ -2150,6 +2912,7 @@ function styleOutput(path, v) {
   return v;
 }
 function renderStyleForm() {
+  renderFontUI();
   for (const el of $$('[data-style]')) {
     const v = getPath(P.style, el.dataset.style);
     if (el.type === 'checkbox') el.checked = !!v;
@@ -2165,6 +2928,7 @@ $('#tab-style').addEventListener('input', e => {
   setPath(P.style, el.dataset.style, v);
   const out = el.nextElementSibling;
   if (out && out.tagName === 'OUTPUT') out.textContent = styleOutput(el.dataset.style, v);
+  if (el.dataset.style.endsWith('.font')) { renderFontUI(); if (S.sel && S.sel.kind === 'cmt') renderEditor(); }
   requestRender();
   commitSoon();
 });
@@ -2279,8 +3043,9 @@ function openExport() {
   $('#exVPrimary').value = P.display.primary;
   $('#exVSecondary').value = P.display.secondary;
 
-  const miss = missingMedia();
-  if (miss.length) toast(`請先開啟所有影片才能輸出 MP4：${miss.map(m => m.name).join('、')}`, true);
+  const miss = [...missingMedia(), ...missingAudio()];
+  if (miss.length) toast(`請先開啟所有影片與音檔才能輸出 MP4：${[...new Set(miss.map(m => m.name))].join('、')}`, true);
+  const pendingGen = P.audio.some(a => a.src === 'gen' && !clipBuf(a));
   const { W: vw, H: vh } = S.out || outputSize();
   const short = Math.min(vw, vh);
   const opts = [[0, `原始（${vw}×${vh}）`]];
@@ -2290,8 +3055,11 @@ function openExport() {
   vol.nextElementSibling.textContent = vol.value + '%';
 
   const ok = MB && 'VideoEncoder' in window;
-  $('#exVideoBtn').disabled = !ok || !!exportJob || miss.length > 0;
-  $('#exVSupport').textContent = ok ? '' : '這個瀏覽器不支援影片輸出，請改用最新版 Chrome 或 Edge。';
+  $('#exVideoBtn').disabled = !ok || !!exportJob || miss.length > 0 || pendingGen;
+  const noFilter = P.media.some(m => lookFilter(m) !== 'none') && !('filter' in document.createElement('canvas').getContext('2d'));
+  $('#exVSupport').textContent = !ok ? '這個瀏覽器不支援影片輸出，請改用最新版 Chrome 或 Edge。'
+    : pendingGen ? '內建配樂產生中，請稍候再開一次輸出視窗。'
+    : noFilter ? '注意：這個瀏覽器輸出時無法套用畫面濾鏡。' : '';
   $('#exportDlg').showModal();
 }
 
@@ -2537,8 +3305,9 @@ async function exportVideo(opt, fileHandle, onProgress) {
   const vCodec = await MB.getFirstEncodableVideoCodec(['avc', 'hevc', 'vp9', 'av1'], { width: W, height: H });
   if (!vCodec) throw new Error('這個瀏覽器無法編碼影片（不支援 H.264 / VP9 / AV1）');
   const OUT_RATE = 48000;
-  const audioLayers = opt.volume > 0 ? S.layers.filter(L => srcs.get(L.m.id).at && (L.m.volume ?? 100) > 0) : [];
-  const aCodec = audioLayers.length
+  const audioLayers = opt.volume > 0 && P.mix.orig > 0 ? S.layers.filter(L => srcs.get(L.m.id).at && (L.m.volume ?? 100) > 0) : [];
+  const clips = opt.volume > 0 ? P.audio.filter(a => clipBuf(a) && a.volume > 0) : [];
+  const aCodec = audioLayers.length || clips.length
     ? await MB.getFirstEncodableAudioCodec(['aac', 'opus'], { numberOfChannels: 2, sampleRate: OUT_RATE })
     : null;
 
@@ -2583,7 +3352,7 @@ async function exportVideo(opt, fileHandle, onProgress) {
       const r = L.rect;
       const x = Math.round(r.x * W), y = Math.round(r.y * H);
       const w = Math.max(2, Math.round((r.x + r.w) * W) - x), h = Math.max(2, Math.round((r.y + r.h) * H) - y);
-      return { L, x, y, w, h, reader: new FrameReader(srcs.get(L.m.id).vt, w, h, L.fit) };
+      return { L, x, y, w, h, filter: lookFilter(L.m), reader: new FrameReader(srcs.get(L.m.id).vt, w, h, L.fit) };
     });
     try {
       for (const [a, b] of ranges) {
@@ -2601,7 +3370,10 @@ async function exportVideo(opt, fileHandle, onProgress) {
               local = Math.max(0, vl.L.dur - 0.001);
             }
             const c = await vl.reader.frameAt(local);
-            if (c) ctx.drawImage(c, vl.x, vl.y, vl.w, vl.h);
+            if (!c) continue;
+            if (vl.filter !== 'none') ctx.filter = vl.filter;
+            ctx.drawImage(c, vl.x, vl.y, vl.w, vl.h);
+            if (vl.filter !== 'none') ctx.filter = 'none';
           }
           renderOverlay(ctx, W, H, T, renderOpt);
           const outT = mapTime(T, cuts);
@@ -2618,7 +3390,13 @@ async function exportVideo(opt, fileHandle, onProgress) {
 
   const audioTask = async () => {
     if (!audioSource) return;
-    const als = audioLayers.map(L => ({ L, gain: (L.m.volume ?? 100) / 100 * opt.volume, reader: new AudioReader(srcs.get(L.m.id).at) }));
+    const als = audioLayers.map(L => ({ L, gain: (L.m.volume ?? 100) / 100 * P.mix.orig / 100 * opt.volume, reader: new AudioReader(srcs.get(L.m.id).at) }));
+    const cls = clips.map(a => {
+      const buf = clipBuf(a);
+      return { a, rate: buf.sampleRate, L: buf.getChannelData(0), R: buf.getChannelData(buf.numberOfChannels > 1 ? 1 : 0) };
+    });
+    const fxOn = P.fx.fadeIn > 0 || P.fx.fadeOut > 0 || (P.fx.trans === 'black' && P.mode === 'sequence' && S.layers.length > 1);
+    let music = new Float32Array(0);
     const CHUNK = 0.5;
     let outFrames = 0;
     try {
@@ -2635,7 +3413,38 @@ async function exportVideo(opt, fileHandle, onProgress) {
             await al.reader.ensure(Math.max(0, s0), Math.min(al.L.dur, s1));
             al.reader.mixInto(data, n, s0, OUT_RATE, al.gain, al.L.dur);
           }
-          for (let i = 0; i < data.length; i++) data[i] = data[i] > 1 ? 1 : data[i] < -1 ? -1 : data[i];
+          // 音樂 / 音效另外混，轉場時只壓低影片原音
+          if (music.length < n * 2) music = new Float32Array(n * 2); else music.fill(0, 0, n * 2);
+          for (const c of cls) {
+            const a = c.a, dur = a.end - a.start;
+            if (c1 <= a.start || c0 >= a.end) continue;
+            const len = c.L.length, inS = Math.floor(a.in * c.rate), span = Math.max(1, len - inS);
+            for (let i = 0; i < n; i++) {
+              const local = c0 + i / OUT_RATE - a.start;
+              if (local < 0 || local >= dur) continue;
+              let k = Math.floor(local * c.rate);
+              if (a.loop) k %= span;
+              k += inS;
+              if (k >= len) continue;
+              const g = clipEnv(a, local) * opt.volume;
+              music[i] += c.L[k] * g;
+              music[n + i] += c.R[k] * g;
+            }
+          }
+          if (fxOn) {
+            for (let i = 0; i < n; i += 64) {
+              const f = fxAt(c0 + i / OUT_RATE, cuts);
+              const gm = f.master * f.media, gc = f.master;
+              for (let j = i; j < Math.min(n, i + 64); j++) {
+                data[j] *= gm; data[n + j] *= gm;
+                music[j] *= gc; music[n + j] *= gc;
+              }
+            }
+          }
+          for (let i = 0; i < data.length; i++) {
+            const v = data[i] + music[i];
+            data[i] = v > 1 ? 1 : v < -1 ? -1 : v;
+          }
           const smp = new MB.AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate: OUT_RATE, timestamp: outFrames / OUT_RATE });
           await audioSource.add(smp);
           smp.close();
@@ -2672,7 +3481,9 @@ async function exportVideo(opt, fileHandle, onProgress) {
 // 全部重繪
 // =====================================================================
 function renderAll() {
+  ensureGenBuffers();
   renderMediaPanel();
+  renderFxPanel();
   renderLangSelects();
   renderLangTable();
   renderStyleForm();
@@ -2688,6 +3499,7 @@ function renderAll() {
 // =====================================================================
 bindEditor($('#subEditor'));
 bindEditor($('#cmtEditor'));
+bindEditor($('#audEditor'));
 
 $('#openVideoBtn').addEventListener('click', () => $('#videoInput').click());
 $('#openProjBtn').addEventListener('click', () => $('#projInput').click());
@@ -2747,8 +3559,14 @@ window.addEventListener('drop', e => {
     if (/\.json$/i.test(f.name)) openProjectFile(f);
     else if (/\.(srt|vtt)$/i.test(f.name)) importSubtitleFile(f);
   }
-  const vids = files.filter(isVideoFile);
-  if (vids.length) addMediaFiles(vids);
+  const fonts = files.filter(f => /\.(ttf|otf|woff2?)$/i.test(f.name));
+  if (fonts.length) importFontFiles(fonts);
+  // 拖到「音訊」分頁的影片也當成音檔（只取聲音）
+  const toAudio = e.target.closest && e.target.closest('#tab-audio');
+  const auds = files.filter(f => isAudioFile(f) || (toAudio && isVideoFile(f)));
+  const vids = files.filter(f => isVideoFile(f) && !auds.includes(f));
+  if (vids.length) addMediaFiles(vids).then(() => { if (auds.length) addAudioFiles(auds); });
+  else if (auds.length) addAudioFiles(auds);
 });
 
 // 快捷鍵
@@ -2806,9 +3624,11 @@ new ResizeObserver(() => { renderTimeline(); }).observe(tlScroll);
 
 if (!MB) toast('找不到 lib/mediabunny 檔案：波形與影片輸出功能無法使用', true);
 computeLayers();
+renderAudioLibrary();
 renderAll();
 layoutStage();
+loadStoredFonts();
 
 // 測試用
-window.__editor = { get P() { return P; }, S, player, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
+window.__editor = { get P() { return P; }, S, player, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
 })();

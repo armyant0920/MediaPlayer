@@ -71,6 +71,7 @@
           <div class="lbl ruler-lbl"></div>
           <div class="lbl" data-row="media">素材</div>
           <div class="lbl" data-row="wave">聲音</div>
+          <div class="lbl" data-row="aud">音樂</div>
           <div class="lbl" data-row="cut">剪輯</div>
           <div class="lbl" data-row="sub">字幕</div>
           <div class="lbl" data-row="cmt">註解</div>
@@ -80,6 +81,7 @@
             <canvas id="tlRuler"></canvas>
             <div class="row" id="rowMedia"></div>
             <div class="row" id="rowWave"><canvas id="waveCanvas"></canvas></div>
+            <div class="row" id="rowAud"></div>
             <div class="row" id="rowCut"></div>
             <div class="row" id="rowSub"></div>
             <div class="row" id="rowCmt"></div>
@@ -95,10 +97,12 @@
     <aside id="panel">
       <nav id="tabs">
         <button data-tab="media" class="on">素材</button>
+        <button data-tab="audio" title="音樂、音效、原音音量">音訊</button>
+        <button data-tab="fx" title="淡入淡出、轉場、濾鏡">特效</button>
         <button data-tab="sub">字幕</button>
         <button data-tab="cmt">註解</button>
-        <button data-tab="lang">語言 / 翻譯</button>
-        <button data-tab="style">樣式</button>
+        <button data-tab="lang" title="語言與翻譯">翻譯</button>
+        <button data-tab="style" title="字型與字幕、註解樣式">樣式</button>
       </nav>
 
       <div class="tab" id="tab-media">
@@ -124,7 +128,59 @@
         </div>
         <h3>輸出畫面尺寸</h3>
         <select id="canvasPreset"></select>
-        <p class="hint">音量超過 100% 只會套用在輸出的影片上，預覽最多 100%。</p>
+        <p class="hint">音量超過 100% 只會套用在輸出的影片上，預覽最多 100%。想換成別的音樂，到「音訊」分頁把原音關掉再加入音樂。</p>
+      </div>
+
+      <div class="tab" id="tab-audio" hidden>
+        <h3 class="first">影片原音</h3>
+        <div class="form-grid">
+          <label>原音音量</label><div class="range"><input type="range" id="origVol" min="0" max="200" step="5"><output></output></div>
+        </div>
+        <div class="tab-actions"><button id="muteOrigBtn">🔇 原音全部靜音</button></div>
+        <p class="hint">這裡是所有影片原音的整體音量；每支影片的音量可在「素材」分頁個別調整。</p>
+
+        <h3>音樂與音效</h3>
+        <div class="tab-actions"><button class="primary" id="addAudioBtn">＋ 匯入音樂 / 音檔</button></div>
+        <p class="hint">支援 MP3、WAV、M4A、OGG 等，也可以選影片檔只取它的聲音。新加入的會放在目前播放位置；在時間軸「音樂」列可以拖曳移動、拖左右邊緣裁切。</p>
+        <div id="audMissing" class="mc-warn" hidden></div>
+        <div id="audEditor" class="editor-card"></div>
+        <ol id="audList" class="item-list"></ol>
+
+        <h3>內建配樂 <span class="muted">（自動循環到影片結尾）</span></h3>
+        <div class="lib-grid" id="libBgm"></div>
+        <h3>內建音效</h3>
+        <div class="lib-grid" id="libSfx"></div>
+        <p class="hint">內建配樂與音效都是這個程式即時合成的，不是網路上的錄音，沒有版權問題，可以放心用在公開發布的影片。按 ▶ 試聽，按「＋ 加入」放到目前播放位置。</p>
+        <input type="file" id="audioInput" accept="audio/*,video/*,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac" multiple hidden>
+      </div>
+
+      <div class="tab" id="tab-fx" hidden>
+        <h3 class="first">開頭 / 結尾</h3>
+        <div class="form-grid">
+          <label>開頭淡入</label><div class="range"><input type="range" data-fx="fadeIn" min="0" max="3" step="0.1"><output></output></div>
+          <label>結尾淡出</label><div class="range"><input type="range" data-fx="fadeOut" min="0" max="3" step="0.1"><output></output></div>
+        </div>
+        <p class="hint">從黑畫面淡入、最後淡出到黑畫面，聲音也會一起淡入淡出。0 秒 = 不使用。</p>
+
+        <div id="transBox">
+          <h3>影片之間的轉場</h3>
+          <div class="form-grid">
+            <label>轉場效果</label>
+            <select data-fx="trans">
+              <option value="none">無（直接切換）</option>
+              <option value="black">黑場（淡出再淡入）</option>
+              <option value="white">閃白</option>
+            </select>
+            <label>轉場長度</label><div class="range"><input type="range" data-fx="transDur" min="0.2" max="2" step="0.1"><output></output></div>
+          </div>
+        </div>
+        <p class="hint" id="transHint"></p>
+
+        <h3>畫面濾鏡</h3>
+        <div id="lookList"></div>
+
+        <h3>註解動畫</h3>
+        <p class="hint">到「註解」分頁選取註解，可以設定出場動畫：淡入淡出、彈出、由下滑入、打字機（逐字出現）。暫停時會顯示完整的樣子方便編輯，播放時才看得到動畫。</p>
       </div>
 
       <div class="tab" id="tab-sub" hidden>
@@ -175,6 +231,30 @@
       </div>
 
       <div class="tab" id="tab-style" hidden>
+        <h3 class="first">字型</h3>
+        <div class="form-grid">
+          <label>字幕字型</label><select data-style="sub.font"></select>
+          <label></label><div class="font-prev" id="fontPrev-sub">字幕預覽 Subtitle 123</div>
+          <label>註解字型</label><select data-style="cmt.font"></select>
+          <label></label><div class="font-prev" id="fontPrev-cmt">註解預覽 Comment 123</div>
+        </div>
+        <div id="fontMissing" class="mc-warn" hidden></div>
+        <div class="tab-actions"><button id="importFontBtn">＋ 匯入字型檔</button><span class="muted">TTF / OTF / WOFF，也可以直接拖進視窗</span></div>
+        <ul id="userFontList" class="font-list"></ul>
+        <details class="font-tips">
+          <summary>推薦免費可商用的中文字型</summary>
+          <p class="hint">內建選項會使用電腦已安裝的字型，沒有安裝時會自動改用黑體。想要固定的風格，可以下載下面的開源字型（SIL OFL 授權，可免費商用），再用「匯入字型檔」加入：</p>
+          <ul>
+            <li><a href="https://fonts.google.com/noto/specimen/Noto+Sans+TC" target="_blank" rel="noopener">思源黑體 Noto Sans TC</a>：清楚好讀，最適合字幕</li>
+            <li><a href="https://fonts.google.com/noto/specimen/Noto+Serif+TC" target="_blank" rel="noopener">思源宋體 Noto Serif TC</a>：明體，適合正式、文藝風格</li>
+            <li><a href="https://github.com/lxgw/LxgwWenkaiTC" target="_blank" rel="noopener">霞鶩文楷 TC</a>：手寫楷書風，親切溫暖</li>
+            <li><a href="https://github.com/justfont/open-huninn-font" target="_blank" rel="noopener">jf open 粉圓</a>：圓體，可愛活潑</li>
+            <li><a href="https://github.com/ButTaiwan/iansui" target="_blank" rel="noopener">芫荽 Iansui</a>：圓潤的手寫風</li>
+          </ul>
+          <p class="hint">匯入的字型存在這台電腦的瀏覽器裡，下次開啟還在；專案檔只記錄字型名稱，換電腦時需要再匯入一次。</p>
+        </details>
+        <input type="file" id="fontInput" accept=".ttf,.otf,.woff,.woff2" multiple hidden>
+
         <h3>字幕樣式</h3>
         <div class="form-grid" id="subStyleForm">
           <label>字體大小</label><div class="range"><input type="range" data-style="sub.size" min="2.5" max="10" step="0.1"><output></output></div>
@@ -280,7 +360,8 @@
         <li>在「字幕」分頁逐句新增字幕：播放到開始的地方按 <kbd>N</kbd>，打字，按 <kbd>Enter</kbd> 接著下一句。</li>
         <li>用 <kbd>[</kbd> <kbd>]</kbd> 把選取的字幕開始 / 結束對齊到目前播放位置，或在時間軸上直接拖曳。</li>
         <li>在「註解」分頁加上你自己的說明文字框，在畫面上拖曳擺放位置。</li>
-        <li>在「語言 / 翻譯」加入要推廣的語言並翻譯。</li>
+        <li>在「翻譯」分頁加入要推廣的語言並翻譯。</li>
+        <li>在「音訊」分頁可以關掉影片原音、加入自己的音樂或內建配樂與音效；「特效」分頁有淡入淡出、轉場與濾鏡；「樣式」分頁可以換字型或匯入字型檔。</li>
         <li>「輸出」：下載各語言字幕檔上傳 YouTube，或輸出燒好字幕的 MP4。</li>
         <li>記得「儲存專案」，之後開啟專案和影片就能繼續編輯。</li>
       </ol>
@@ -313,6 +394,7 @@
   <div id="toast"></div>
 
   <script src="lib/mediabunny-1.66.5.min.js"></script>
+  <script src="sounds.js"></script>
   <script src="editor.js"></script>
 </body>
 </html>
