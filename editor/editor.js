@@ -71,12 +71,14 @@ function newProject() {
     app: 'mlsub-editor',
     version: 1,
     nextId: 1,
-    mode: 'sequence',          // 'sequence' 前後接續 | 'grid' 多窗格同畫面
-    media: [],                 // { id, name, size, duration, w, h, volume, offset, look, bright, contrast, sat }
+    media: [],                 // 影片素材：{ id, name, size, duration, w, h, volume, look, bright, contrast, sat }
+    // 段落依序播放；每段放一支影片＝單一畫面，放多支＝多窗格同畫面
+    // { id, layout, fit, items: [{ id, mid, in: 從影片第幾秒開始, len: 長度（null＝到影片結尾）, offset: 在段落中延後幾秒出現 }] }
+    segments: [],
     audio: [],                 // 音樂 / 音效：{ id, src: 'file'|'gen', gen, name, size, srcDur, start, end, in, volume, fadeIn, fadeOut, loop }
     mix: { orig: 100 },        // 影片原音的整體音量
     fx: { fadeIn: 0, fadeOut: 0, trans: 'none', transDur: 0.6 },
-    grid: { layout: 'grid', fit: 'cover', gap: 0.5, bg: '#000000' },
+    grid: { layout: 'grid', fit: 'cover', gap: 0.5, bg: '#000000' },   // layout / fit 是新多窗格段落的預設值
     canvas: { preset: 'auto' },
     languages: [{ code: 'zh-TW', name: '繁體中文' }],
     display: { primary: 'zh-TW', secondary: '' },
@@ -99,7 +101,10 @@ const S = {                         // 執行期狀態（不存檔）
   files: new Map(),                 // 影片 id → { file, url, el, peaks }
   layers: [],                       // computeLayers() 的結果
   out: null,                        // 輸出畫面尺寸 { W, H }
-  selMedia: null,
+  selSeg: null,
+  segs: [],                         // computeLayers() 算出的每個段落位置 { id, g, start, end, dur, n }
+  segSnap: null,                    // 上次段落位置（段落變動後，字幕等跟著移動用）
+  layerEls: new Map(),              // 每個窗格的 <video>：item id → { el, url }
   relinkId: null,
   duration: 0,
   sel: null,                        // { kind: 'sub' | 'cmt' | 'cut', id }
@@ -325,6 +330,7 @@ function updateUndoButtons() {
 function afterProjectReplaced(resetSel = true) {
   normalizeProject();
   computeLayers();
+  segSnapshot();
   syncMediaElements();
   updateEmptyStage();
   if (resetSel || (S.sel && !selectedItem())) S.sel = null;
@@ -345,11 +351,10 @@ function normalizeProject() {
     P.media = P.source ? [{ id: 'm0', name: P.source.name, size: P.source.size, duration: P.source.duration || 0, w: 0, h: 0, volume: 100, offset: 0 }] : [];
   }
   delete P.source;
-  P.mode = P.mode === 'grid' ? 'grid' : 'sequence';
   P.grid = Object.assign({}, d.grid, P.grid);
   P.canvas = Object.assign({}, d.canvas, P.canvas);
   for (const m of P.media) {
-    m.volume ??= 100; m.offset ??= 0;
+    m.volume ??= 100;
     m.look ??= 'none'; m.bright ??= 100; m.contrast ??= 100; m.sat ??= 100;
   }
   P.audio = Array.isArray(P.audio) ? P.audio : [];
@@ -365,10 +370,26 @@ function normalizeProject() {
     c.text ??= {}; c.anim ??= ''; c.font ??= '';
   }
   for (const s of P.subtitles) s.text ??= {};
-  const maxId = [...P.subtitles, ...P.comments, ...P.cuts, ...P.media, ...P.audio]
+  const segs = Array.isArray(P.segments) ? P.segments : [];
+  const maxId = [...P.subtitles, ...P.comments, ...P.cuts, ...P.media, ...P.audio, ...segs, ...segs.flatMap(g => g.items || [])]
     .map(x => parseInt(String(x.id).replace(/\D/g, ''), 10) || 0)
     .reduce((a, b) => Math.max(a, b), 0);
   P.nextId = Math.max(P.nextId || 1, maxId + 1);
+  // 舊版專案（整個專案只有一種模式）轉成段落
+  if (!Array.isArray(P.segments)) {
+    const item = m => ({ id: newId('i'), mid: m.id, in: 0, len: null, offset: P.mode === 'grid' ? m.offset || 0 : 0 });
+    P.segments = P.mode === 'grid' && P.media.length
+      ? [{ id: newId('g'), layout: P.grid.layout, fit: P.grid.fit, items: P.media.map(item) }]
+      : P.media.map(m => ({ id: newId('g'), layout: P.grid.layout, fit: P.grid.fit, items: [item(m)] }));
+  }
+  delete P.mode;
+  for (const m of P.media) delete m.offset;
+  for (const g of P.segments) {
+    g.layout ??= P.grid.layout; g.fit ??= P.grid.fit;
+    g.items = (g.items || []).filter(it => P.media.some(m => m.id === it.mid));
+    for (const it of g.items) { it.in = Math.max(0, it.in || 0); it.len ??= null; it.offset = Math.max(0, it.offset || 0); }
+  }
+  P.segments = P.segments.filter(g => g.items.length);
   sortItems();
 }
 
@@ -470,9 +491,9 @@ function fxAt(t, cuts = mergedCuts()) {
     if (fx.fadeOut > 0) master = Math.min(master, (total - o) / fx.fadeOut);
     master = clamp(master, 0, 1);
   }
-  if (fx.trans !== 'none' && P.mode === 'sequence' && S.layers.length > 1) {
+  if (fx.trans !== 'none' && S.segs.length > 1) {
     const half = Math.max(0.05, fx.transDur / 2);
-    for (let i = 1; i < S.layers.length; i++) trans = Math.min(trans, Math.abs(t - S.layers[i].start) / half);
+    for (let i = 1; i < S.segs.length; i++) trans = Math.min(trans, Math.abs(t - S.segs[i].start) / half);
     trans = clamp(trans, 0, 1);
   }
   return { master, trans, media: fx.trans === 'black' ? trans : 1 };
@@ -688,8 +709,9 @@ function outputSize() {
     const [w, h] = pre.split('x').map(Number);
     if (w && h) return { W: w, H: h };
   }
-  if (P.mode === 'grid') return { W: 1920, H: 1080 };
-  const m = P.media.find(x => x.w && x.h);
+  if (P.segments.some(g => g.items.length > 1)) return { W: 1920, H: 1080 };
+  const first = P.segments[0] && P.media.find(m => m.id === P.segments[0].items[0].mid);
+  const m = first && first.w && first.h ? first : P.media.find(x => x.w && x.h);
   return m ? { W: m.w, H: m.h } : { W: 1920, H: 1080 };
 }
 
@@ -747,24 +769,80 @@ function gridRects(n, layout, W, H, gapPct) {
   return rects;
 }
 
-/** 依目前模式算出每支影片在時間軸上的位置與畫面中的位置 */
+/** 段落中一支影片實際播放的長度 */
+function itemLen(it, m) {
+  const full = Math.max(0, (m.duration || 0) - (it.in || 0));
+  return it.len == null ? full : clamp(it.len, 0, full);
+}
+
+/** 依段落算出每個窗格在時間軸上的位置與畫面中的位置 */
 function computeLayers() {
   const { W, H } = outputSize();
   S.out = { W, H };
-  const ms = P.media.filter(m => m.duration > 0);
-  const layers = [];
-  if (P.mode === 'grid') {
-    const rects = gridRects(ms.length, P.grid.layout, W, H, P.grid.gap);
-    ms.forEach((m, i) => layers.push({ m, start: Math.max(0, m.offset || 0), dur: m.duration, rect: rects[i], fit: P.grid.fit, hold: true }));
-  } else {
-    let t = 0;
-    for (const m of ms) {
-      layers.push({ m, start: t, dur: m.duration, rect: { x: 0, y: 0, w: 1, h: 1 }, fit: 'contain', hold: false });
-      t += m.duration;
-    }
+  const layers = [], segs = [];
+  let t = 0;
+  for (const g of P.segments) {
+    const items = g.items.map(it => ({ it, m: P.media.find(m => m.id === it.mid) })).filter(x => x.m && x.m.duration > 0);
+    const n = items.length;
+    const dur = items.reduce((a, x) => Math.max(a, (x.it.offset || 0) + itemLen(x.it, x.m)), 0);
+    if (!n || dur <= 0) continue;
+    const rects = n > 1 ? gridRects(n, g.layout, W, H, P.grid.gap) : [{ x: 0, y: 0, w: 1, h: 1 }];
+    items.forEach((x, i) => layers.push({
+      key: x.it.id, it: x.it, m: x.m, seg: g, segIdx: segs.length, lane: i,
+      start: t + (x.it.offset || 0), dur: itemLen(x.it, x.m), in: x.it.in || 0,
+      rect: rects[i], fit: n > 1 ? g.fit : 'contain', hold: n > 1, segStart: t, segEnd: t + dur,
+    }));
+    segs.push({ id: g.id, g, start: t, end: t + dur, dur, n });
+    t += dur;
   }
   S.layers = layers;
-  S.duration = layers.reduce((a, L) => Math.max(a, L.start + L.dur), 0);
+  S.segs = segs;
+  S.duration = t;
+}
+
+const segAt = t => S.segs.find(g => t >= g.start && t < g.end) || (t >= S.duration ? S.segs[S.segs.length - 1] : null);
+
+/** 記下段落目前的位置，之後段落變動時字幕等依此移動 */
+function segSnapshot() {
+  S.segSnap = { segs: S.segs.map(g => ({ id: g.id, start: g.start, end: g.end })), total: S.duration };
+}
+
+/** 段落變動後，字幕 / 註解 / 剪輯 / 音效跟著所屬段落移動。
+ *  route(段落 id, 段落內秒數) → [新段落 id, 新秒數]，回傳 null 表示刪除 */
+function remapTimed(route) {
+  const snap = S.segSnap;
+  if (!snap || !snap.segs.length) return;
+  const now = new Map(S.segs.map(g => [g.id, g]));
+  const last = snap.segs[snap.segs.length - 1];
+  const locate = t => snap.segs.find(g => t >= g.start - 1e-6 && (t < g.end - 1e-6 || (g === last && t <= g.end + 1e-6)));
+  const fix = (arr, isAudio) => arr.filter(it => {
+    const g = locate(it.start);
+    if (!g) return true;
+    if (isAudio && it.end > g.end + 1e-3) return true;    // 跨越多個段落的配樂不移動
+    let sid = g.id, r = it.start - g.start;
+    if (route) {
+      const rr = route(sid, r);
+      if (!rr) return false;
+      [sid, r] = rr;
+    }
+    const ng = now.get(sid);
+    if (!ng) return false;
+    const d = ng.start + r - it.start;
+    it.start += d;
+    it.end += d;
+    return true;
+  });
+  P.subtitles = fix(P.subtitles);
+  P.comments = fix(P.comments);
+  P.cuts = fix(P.cuts);
+  P.audio = fix(P.audio, true);
+  sortItems();
+}
+
+/** 段落範圍內的字幕、註解等數量（刪除段落前提醒用） */
+function countInSeg(sg) {
+  return [...P.subtitles, ...P.comments, ...P.audio.filter(a => a.end <= sg.end + 1e-3)]
+    .filter(it => it.start >= sg.start - 1e-6 && it.start < sg.end - 1e-6).length;
 }
 
 /** 影片的濾鏡（CSS filter 字串），預覽用在 <video>，輸出用在 canvas */
@@ -809,53 +887,77 @@ function layoutStage() {
   requestRender();
 }
 
-/** 把每支影片的 <video> 放到對應的窗格位置 */
+/** 每個窗格一個 <video>，放到對應的位置 */
 function syncMediaElements() {
-  layersEl.style.background = P.mode === 'grid' ? P.grid.bg : '#000';
-  const order = [];
+  const order = [], want = new Set();
   for (const L of S.layers) {
     const rt = S.files.get(L.m.id);
     if (!rt) continue;
+    let e = S.layerEls.get(L.key);
+    if (!e || e.url !== rt.url) {
+      if (e) { e.el.pause(); e.el.remove(); }
+      const el = document.createElement('video');
+      el.className = 'layer';
+      el.preload = 'auto';
+      el.playsInline = true;
+      el.muted = true;
+      el.src = rt.url;
+      e = { el, url: rt.url };
+      S.layerEls.set(L.key, e);
+      layersEl.appendChild(el);
+    }
+    want.add(L.key);
     const r = L.rect;
-    Object.assign(rt.el.style, {
+    Object.assign(e.el.style, {
       left: r.x * 100 + '%', top: r.y * 100 + '%', width: r.w * 100 + '%', height: r.h * 100 + '%',
       objectFit: L.fit, display: '', filter: lookFilter(L.m),
     });
-    order.push(rt.el);
+    order.push(e.el);
+  }
+  for (const [k, e] of S.layerEls) {
+    if (want.has(k)) continue;
+    e.el.pause();
+    e.el.removeAttribute('src');
+    e.el.load();
+    e.el.remove();
+    S.layerEls.delete(k);
   }
   // 依圖層順序排列（子母畫面時後面的影片在上層）；順序沒變就不要動，移動元素會讓影片暫停
-  const cur = Array.from(layersEl.children).filter(el => order.includes(el));
-  if (cur.some((el, i) => el !== order[i])) order.forEach(el => layersEl.appendChild(el));
-  for (const rt of S.files.values()) {
-    if (!order.includes(rt.el)) { rt.el.pause(); rt.el.style.display = 'none'; }
-  }
+  const cur = Array.from(layersEl.children);
+  if (cur.length !== order.length || cur.some((el, i) => el !== order[i])) order.forEach(el => layersEl.appendChild(el));
   syncLayers(true);
 }
 
-/** 依播放頭時間讓每支影片播放到正確位置 */
+/** 依播放頭時間讓每個窗格播放到正確位置 */
 function syncLayers(force) {
   const T = player.currentTime;
   const playing = player._playing;
   const f = fxAt(T);
   if (AE.master) AE.master.gain.setTargetAtTime(f.master, AE.ctx.currentTime, 0.015);
+  const cur = segAt(T);
+  layersEl.style.background = cur && cur.n > 1 ? P.grid.bg : '#000';
   for (const L of S.layers) {
-    const rt = S.files.get(L.m.id);
-    if (!rt) continue;
-    const el = rt.el;
+    const e = S.layerEls.get(L.key);
+    if (!e) continue;
+    const el = e.el;
     const local = T - L.start;
-    const active = local >= 0 && local < L.dur - 0.03;
-    const visible = local >= 0 && (local < L.dur || L.hold);
+    const inSeg = cur && cur.id === L.seg.id;
+    const active = inSeg && local >= 0 && local < L.dur - 0.03;
+    const visible = inSeg && local >= 0 && (local < L.dur || L.hold || T >= S.duration - 0.05);
     el.style.visibility = visible ? 'visible' : 'hidden';
     const vol = (L.m.volume ?? 100) / 100 * P.mix.orig / 100 * f.master * f.media;
     el.muted = vol <= 0;
     el.volume = clamp(vol, 0, 1);
     if (active) {
-      if (force || Math.abs(el.currentTime - local) > 0.3) el.currentTime = local;
+      const target = L.in + local;
+      if (force || Math.abs(el.currentTime - target) > 0.3) el.currentTime = target;
       if (playing && el.paused) el.play().catch(() => {});
       if (!playing && !el.paused) el.pause();
     } else {
       if (!el.paused) el.pause();
-      if (force) el.currentTime = local < 0 ? 0 : Math.max(0, L.dur - 0.04);
+      // 還沒輪到的窗格先跳到開始位置，切換段落時比較順
+      const target = L.in + (local < 0 ? 0 : Math.max(0, L.dur - 0.04));
+      if ((force || Math.abs(el.currentTime - target) > 0.05) && !el.seeking && el.readyState > 0) el.currentTime = target;
     }
   }
 }
@@ -1123,21 +1225,19 @@ function audition(buf, key) {
 function loadMediaFile(m, file) {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
-    const el = document.createElement('video');
-    el.className = 'layer';
-    el.preload = 'auto';
-    el.playsInline = true;
+    const el = document.createElement('video');   // 只用來讀取長度與尺寸；畫面上的窗格另外建立
+    el.preload = 'metadata';
     el.muted = true;
-    el.style.display = 'none';
     el.addEventListener('loadedmetadata', () => {
       const old = S.files.get(m.id);
-      if (old) { old.el.remove(); URL.revokeObjectURL(old.url); }
+      if (old) URL.revokeObjectURL(old.url);
       if (m.duration && Math.abs(m.duration - el.duration) > 1) {
         toast(`注意：「${file.name}」的長度和專案記錄的不同，字幕時間可能對不上。`, true);
       }
       Object.assign(m, { name: file.name, size: file.size, duration: el.duration, w: el.videoWidth, h: el.videoHeight });
-      S.files.set(m.id, { file, url, el, peaks: null, peaksMax: 0.01, peaksState: '' });
-      layersEl.appendChild(el);
+      S.files.set(m.id, { file, url, duration: el.duration, peaks: null, peaksMax: 0.01, peaksState: '' });
+      el.removeAttribute('src');
+      el.load();
       resolve();
     }, { once: true });
     el.addEventListener('error', () => { URL.revokeObjectURL(url); reject(new Error('unsupported')); }, { once: true });
@@ -1160,16 +1260,22 @@ async function addMediaFiles(fileList, relinkId = null) {
     if (!m) m = P.media.find(x => !S.files.has(x.id) && x.name === f.name && x.size === f.size)
       || P.media.find(x => !S.files.has(x.id) && x.name === f.name);
     const isNew = !m;
-    if (isNew) m = { id: newId('m'), name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, offset: 0, look: 'none', bright: 100, contrast: 100, sat: 100 };
+    if (isNew) m = { id: newId('m'), name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, look: 'none', bright: 100, contrast: 100, sat: 100 };
     try {
       await loadMediaFile(m, f);
     } catch {
       toast(`無法開啟「${f.name}」：瀏覽器不支援這個影片格式，建議轉成 MP4 (H.264/AAC)。`, true);
       continue;
     }
-    if (isNew) { P.media.push(m); added++; }
+    if (isNew) {
+      P.media.push(m);
+      P.segments.push(newSegment([m.id]));
+      added++;
+    }
   }
   computeLayers();
+  remapTimed();
+  segSnapshot();
   syncMediaElements();
   commit();
   $('#stageEmpty').hidden = ready();
@@ -1181,9 +1287,16 @@ async function addMediaFiles(fileList, relinkId = null) {
   queuePeaks();
   const miss = missingMedia();
   if (miss.length) toast(`還有 ${miss.length} 支影片尚未開啟：${miss.map(m => m.name).join('、')}`, true);
-  else if (added && P.media.length > 1) {
-    toast(P.mode === 'grid' ? `已加入 ${added} 支影片（多窗格同畫面）` : `已加入 ${added} 支影片，接在時間軸最後面`);
+  else if (added && P.segments.length > 1) {
+    toast(`已加入 ${added} 支影片，各自成為新的段落接在最後面。要同畫面多窗格，按段落的「⤒ 與上一段合併」`);
   }
+}
+
+function newSegment(mids) {
+  return {
+    id: newId('g'), layout: P.grid.layout, fit: P.grid.fit,
+    items: mids.map(mid => ({ id: newId('i'), mid, in: 0, len: null, offset: 0 })),
+  };
 }
 
 function maybeRestoreAutosave(file) {
@@ -1218,7 +1331,7 @@ function relinkLoadedFiles() {
     const i = pool.findIndex(rt => rt.file.name === m.name && rt.file.size === m.size);
     if (i >= 0) map.set(m.id, pool.splice(i, 1)[0]);
   }
-  for (const rt of pool) { rt.el.remove(); URL.revokeObjectURL(rt.url); }
+  for (const rt of pool) URL.revokeObjectURL(rt.url);
   S.files = map;
 }
 
@@ -1279,121 +1392,95 @@ async function saveProject() {
 }
 
 // =====================================================================
-// 素材面板：模式、影片清單、多窗格版面
+// 素材面板：影片素材、段落（單一畫面 / 多窗格）
 // =====================================================================
+const mediaById = id => P.media.find(m => m.id === id);
+const segById = id => P.segments.find(g => g.id === id);
+
 function renderMediaPanel() {
-  for (const r of $$('input[name="mode"]')) r.checked = r.value === P.mode;
-  $('#modeHint').textContent = P.mode === 'grid'
-    ? '所有影片同時播放，排成多個窗格合成一支影片。可在時間軸「素材」列拖曳，調整每支影片從什麼時候開始。'
-    : '影片依清單順序一支接一支，剪成一支影片。用 ↑ ↓ 調整順序，用「入點 / 出點 / 剪掉區間」修掉不要的片段。';
-  $('#gridSettings').hidden = P.mode !== 'grid';
-  $('#gridLayout').innerHTML = GRID_LAYOUTS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
-  $('#gridLayout').value = P.grid.layout;
-  $('#gridFit').value = P.grid.fit;
+  const multi = P.segments.some(g => g.items.length > 1);
+  $('#gridSettings').hidden = !multi;
   $('#gridGap').value = P.grid.gap;
   $('#gridGap').nextElementSibling.textContent = P.grid.gap + '%';
   $('#gridBg').value = P.grid.bg;
   const { W, H } = outputSize();
   $('#canvasPreset').innerHTML = CANVAS_PRESETS.map(([v, l]) =>
-    `<option value="${v}">${v === 'auto' ? `自動（${W}×${H}${P.mode === 'grid' ? '' : '，依第一支影片'}）` : l}</option>`).join('');
+    `<option value="${v}">${v === 'auto' ? `自動（${W}×${H}${multi ? '' : '，依第一支影片'}）` : l}</option>`).join('');
   $('#canvasPreset').value = P.canvas.preset;
 
-  const n = P.media.length;
-  $('#mediaList').innerHTML = n ? P.media.map((m, i) => {
-    const L = S.layers.find(x => x.m.id === m.id);
+  // 影片素材
+  $('#mediaList').innerHTML = P.media.length ? P.media.map(m => {
     const missing = !S.files.has(m.id);
-    const sel = S.selMedia === m.id;
-    return `<div class="media-card${sel ? ' sel' : ''}${missing ? ' missing' : ''}" data-id="${m.id}">
+    const uses = P.segments.filter(g => g.items.some(it => it.mid === m.id)).length;
+    return `<div class="media-card${missing ? ' missing' : ''}" data-id="${m.id}">
       <div class="mc-head">
-        <span class="mc-idx">${i + 1}</span>
         <span class="mc-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
         <span class="muted mono">${fmtTime(m.duration, false)}</span>
-        <button data-m="up" title="往前移"${i === 0 ? ' disabled' : ''}>↑</button>
-        <button data-m="down" title="往後移"${i === n - 1 ? ' disabled' : ''}>↓</button>
-        <button data-m="del" class="danger" title="從專案移除">✕</button>
+        <button data-m="newSeg" title="用這支影片在最後面新增一個段落">＋ 新段落</button>
+        <button data-m="del" class="danger" title="從專案移除（所有段落中的這支影片都會移除）">✕</button>
       </div>
       ${missing ? `<div class="mc-warn">⚠ 尚未開啟這個檔案 <button data-m="relink">開啟檔案</button></div>` : ''}
       <div class="mc-row"><span class="muted">音量</span>
-        <div class="range"><input type="range" data-m="volume" min="0" max="200" step="5" value="${m.volume ?? 100}"><output>${m.volume ?? 100}%</output></div></div>
-      ${P.mode === 'grid'
-        ? `<div class="mc-row"><span class="muted">開始於</span><input data-m="offset" class="mono" value="${fmtTime(m.offset || 0)}"><button data-m="offsetNow" title="從目前播放頭的位置開始">⤓ 播放頭</button></div>`
-        : (L ? `<div class="mc-row muted">時間軸 ${fmtTime(L.start)} – ${fmtTime(L.start + L.dur)}</div>` : '')}
+        <div class="range"><input type="range" data-m="volume" min="0" max="200" step="5" value="${m.volume ?? 100}"><output>${m.volume ?? 100}%</output></div>
+        <span class="muted small">用在 ${uses} 段</span></div>
     </div>`;
   }).join('') : '<p class="hint">還沒有影片。按「＋ 加入影片」，可以一次選多支。</p>';
+
+  // 段落
+  const mediaOpts = P.media.map(m => `<option value="${m.id}">${escapeHtml(m.name)}</option>`).join('');
+  $('#segList').innerHTML = P.segments.map((g, i) => {
+    const sg = S.segs.find(x => x.id === g.id);
+    const n = g.items.length;
+    const sel = S.selSeg === g.id;
+    const items = g.items.map(it => {
+      const m = mediaById(it.mid);
+      const len = m ? itemLen(it, m) : 0;
+      return `<div class="seg-item" data-item="${it.id}">
+        <div class="mc-row"><span class="mc-name" title="${escapeHtml(m ? m.name : '')}">${S.files.has(it.mid) ? '' : '⚠ '}${escapeHtml(m ? m.name : '?')}</span>
+          <span class="muted mono">${fmtTime(len, false)}</span>
+          ${n > 1 ? '<button data-s="rmItem" title="從這個段落移除">✕</button>' : ''}</div>
+        <div class="seg-times">
+          <label>從影片第<input data-s="in" class="mono" value="${fmtTime(it.in)}"></label>
+          <label>長度<input data-s="len" class="mono" value="${it.len == null ? '到結尾' : fmtTime(len)}" title="輸入時間，或清空 = 播到影片結尾"></label>
+          ${n > 1 ? `<label>延後出現<input data-s="offset" class="mono" value="${fmtTime(it.offset)}"></label>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    return `<div class="seg-card${sel ? ' sel' : ''}" data-seg="${g.id}">
+      <div class="mc-head">
+        <span class="seg-no">段落 ${i + 1}</span>
+        <span class="seg-kind">${n > 1 ? `多窗格 ×${n}` : '單一畫面'}</span>
+        <span class="spacer"></span>
+        <button data-s="up" title="往前移"${i === 0 ? ' disabled' : ''}>↑</button>
+        <button data-s="down" title="往後移"${i === P.segments.length - 1 ? ' disabled' : ''}>↓</button>
+        <button data-s="merge" title="和上一段合併成同一個畫面（多窗格）"${i === 0 ? ' disabled' : ''}>⤒ 合併</button>
+        <button data-s="del" class="danger" title="刪除這個段落">✕</button>
+      </div>
+      <div class="seg-range muted mono">${sg ? `時間軸 ${fmtTime(sg.start)} – ${fmtTime(sg.end)}（${sg.dur.toFixed(1)} 秒）` : ''}</div>
+      ${n > 1 ? `<div class="mc-row"><span class="muted">版面</span>
+        <select data-s="layout">${GRID_LAYOUTS.map(([v, l]) => `<option value="${v}"${g.layout === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
+        <select data-s="fit" title="畫面填法"><option value="cover"${g.fit === 'cover' ? ' selected' : ''}>填滿（裁切）</option><option value="contain"${g.fit === 'contain' ? ' selected' : ''}>完整顯示</option></select></div>` : ''}
+      ${items}
+      <div class="mc-row"><select data-s="addItem" class="seg-add"><option value="">＋ 再放一支影片到這個段落（變成多窗格）…</option>${mediaOpts}</select></div>
+    </div>`;
+  }).join('');
 }
 
-function selectMedia(id) {
-  S.selMedia = id;
+function selectSegment(id, { scroll = true } = {}) {
+  S.selSeg = id;
   showTab('media');
   renderMediaPanel();
   renderTimeline();
-  const card = document.querySelector(`.media-card[data-id="${id}"]`);
-  if (card) card.scrollIntoView({ block: 'nearest' });
+  const card = document.querySelector(`.seg-card[data-seg="${id}"]`);
+  if (card && scroll) card.scrollIntoView({ block: 'nearest' });
 }
 
-/** 調整順序：前後接續模式下，字幕 / 註解 / 剪輯跟著所屬的影片一起移動 */
-function moveMedia(i, j) {
-  if (j < 0 || j >= P.media.length) return;
-  commit();
-  const before = new Map(S.layers.map(L => [L.m.id, L]));
-  [P.media[i], P.media[j]] = [P.media[j], P.media[i]];
+/** 段落或影片變動後重算，並讓字幕等跟著所屬段落移動 */
+function afterMediaChange(route) {
   computeLayers();
-  if (P.mode === 'sequence') {
-    const after = new Map(S.layers.map(L => [L.m.id, L]));
-    for (const it of [...P.subtitles, ...P.comments, ...P.cuts, ...P.audio]) {
-      const L = [...before.values()].find(x => it.start >= x.start - 1e-6 && it.start < x.start + x.dur);
-      if (!L || !after.has(L.m.id)) continue;
-      if (P.audio.includes(it) && it.end > L.start + L.dur + 1e-6) continue; // 跨越多支影片的配樂不移動
-      const d = after.get(L.m.id).start - L.start;
-      it.start += d;
-      it.end += d;
-    }
-    sortItems();
-  }
-  afterMediaChange();
-}
-
-function removeMedia(id) {
-  const m = P.media.find(x => x.id === id);
-  if (!m) return;
-  const L = S.layers.find(x => x.m.id === id);
-  commit();
-  if (P.mode === 'sequence' && L) {
-    const a = L.start, b = L.start + L.dur;
-    const all = [...P.subtitles, ...P.comments, ...P.cuts];
-    const inside = all.filter(it => it.start >= a - 1e-6 && it.start < b);
-    const nText = inside.filter(it => it.text).length;
-    if (!confirm(`要從專案移除「${m.name}」嗎？` + (nText ? `\n這支影片範圍內的 ${nText} 個字幕 / 註解也會一起刪除。` : '') + '\n（可以用「復原」找回）')) return;
-    const keep = it => !(it.start >= a - 1e-6 && it.start < b);
-    P.subtitles = P.subtitles.filter(keep);
-    P.comments = P.comments.filter(keep);
-    P.cuts = P.cuts.filter(keep);
-    P.audio = P.audio.filter(it => keep(it) || it.end > b + 1e-6);
-    for (const it of [...P.subtitles, ...P.comments, ...P.cuts, ...P.audio]) {
-      if (it.start >= b) { it.start -= b - a; it.end -= b - a; }
-      else if (it.end > a) it.end = Math.max(it.start + MIN_LEN, it.end - Math.min(it.end, b) + a);
-    }
-  } else if (!confirm(`要從專案移除「${m.name}」嗎？（可以用「復原」找回）`)) return;
-  P.media.splice(P.media.indexOf(m), 1);
-  if (S.selMedia === id) S.selMedia = null;
-  afterMediaChange();
-}
-
-function setMode(mode) {
-  if (mode === P.mode) return;
-  if ((P.subtitles.length || P.comments.length || P.cuts.length) &&
-    !confirm('切換模式後時間軸會重新排列，已經加上的字幕、註解與剪輯「不會」自動調整時間。確定要切換嗎？')) {
-    renderMediaPanel();
-    return;
-  }
-  commit();
-  P.mode = mode;
-  afterMediaChange();
-  zoomFit();
-}
-
-function afterMediaChange() {
-  computeLayers();
+  remapTimed(route);
+  segSnapshot();
+  if (S.selSeg && !segById(S.selSeg)) S.selSeg = null;
   syncMediaElements();
   commit();
   layoutStage();
@@ -1401,27 +1488,97 @@ function afterMediaChange() {
   if (player.currentTime > S.duration) player.currentTime = S.duration;
 }
 
+function moveSegment(i, j) {
+  if (j < 0 || j >= P.segments.length) return;
+  commit();
+  [P.segments[i], P.segments[j]] = [P.segments[j], P.segments[i]];
+  afterMediaChange();
+}
+
+function removeSegment(id) {
+  const sg = S.segs.find(x => x.id === id);
+  const n = sg ? countInSeg(sg) : 0;
+  if (!confirm('要刪除這個段落嗎？' + (n ? `\n段落範圍內的 ${n} 個字幕 / 註解 / 音效也會一起刪除。` : '') + '\n（可以用「復原」找回）')) return;
+  commit();
+  P.segments = P.segments.filter(g => g.id !== id);
+  afterMediaChange();
+}
+
+/** 和上一段合併成同一個畫面 */
+function mergeWithPrev(i) {
+  const a = P.segments[i - 1], b = P.segments[i];
+  if (!a || !b) return;
+  commit();
+  for (const it of b.items) a.items.push(it);
+  P.segments.splice(i, 1);
+  S.selSeg = a.id;
+  afterMediaChange((sid, r) => [sid === b.id ? a.id : sid, r]);
+  toast(`段落 ${i} 現在有 ${a.items.length} 個窗格，可以在段落卡片上選版面`);
+}
+
+/** 在播放頭位置把段落切成兩段 */
+function splitSegment() {
+  if (!ready()) return;
+  const T = player.currentTime;
+  const sg = S.segs.find(g => T > g.start + 0.05 && T < g.end - 0.05);
+  if (!sg) return toast('請把播放頭移到某個段落的中間再分割');
+  const x = T - sg.start;
+  const g = sg.g;
+  const first = [], second = [];
+  for (const it of g.items) {
+    const m = mediaById(it.mid);
+    const len = itemLen(it, m), o = it.offset || 0;
+    if (o + len <= x + 1e-6) first.push(it);
+    else if (o >= x - 1e-6) second.push(Object.assign({}, it, { id: newId('i'), offset: o - x }));
+    else {
+      first.push(Object.assign({}, it, { len: x - o }));
+      second.push(Object.assign({}, it, { id: newId('i'), in: (it.in || 0) + (x - o), len: it.len == null ? null : len - (x - o), offset: 0 }));
+    }
+  }
+  commit();
+  g.items = first;
+  const g2 = { id: newId('g'), layout: g.layout, fit: g.fit, items: second };
+  P.segments.splice(P.segments.indexOf(g) + 1, 0, g2);
+  S.selSeg = g2.id;
+  afterMediaChange((sid, r) => (sid === g.id && r >= x - 1e-6 ? [g2.id, r - x] : [sid, r]));
+  toast(`已在 ${fmtTime(T)} 分割成兩個段落`);
+}
+
+function removeMedia(id) {
+  const m = mediaById(id);
+  if (!m) return;
+  const gone = S.segs.filter(sg => sg.g.items.every(it => it.mid === id));
+  const n = gone.reduce((a, sg) => a + countInSeg(sg), 0);
+  if (!confirm(`要從專案移除「${m.name}」嗎？` + (n ? `\n只有這支影片的段落會刪除，範圍內的 ${n} 個字幕 / 註解 / 音效也會一起刪除。` : '') + '\n（可以用「復原」找回）')) return;
+  commit();
+  for (const g of P.segments) g.items = g.items.filter(it => it.mid !== id);
+  P.segments = P.segments.filter(g => g.items.length);
+  P.media.splice(P.media.indexOf(m), 1);
+  afterMediaChange();
+}
+
 $('#mediaList').addEventListener('click', e => {
   const card = e.target.closest('.media-card');
-  if (!card) return;
-  const id = card.dataset.id;
-  const i = P.media.findIndex(m => m.id === id);
   const b = e.target.closest('button[data-m]');
-  if (!b) { if (S.selMedia !== id) selectMedia(id); return; }
+  if (!card || !b) return;
+  const id = card.dataset.id;
   switch (b.dataset.m) {
-    case 'up': moveMedia(i, i - 1); break;
-    case 'down': moveMedia(i, i + 1); break;
+    case 'newSeg': {
+      commit();
+      const g = newSegment([id]);
+      P.segments.push(g);
+      S.selSeg = g.id;
+      afterMediaChange();
+      toast('已在最後面新增段落，可用 ↑ ↓ 調整位置');
+      break;
+    }
     case 'del': removeMedia(id); break;
     case 'relink': S.relinkId = id; $('#videoInput').multiple = false; $('#videoInput').click(); break;
-    case 'offsetNow':
-      P.media[i].offset = Math.round(player.currentTime * 1000) / 1000;
-      afterMediaChange();
-      break;
   }
 });
 $('#mediaList').addEventListener('input', e => {
   const card = e.target.closest('.media-card');
-  const m = card && P.media.find(x => x.id === card.dataset.id);
+  const m = card && mediaById(card.dataset.id);
   if (!m || e.target.dataset.m !== 'volume') return;
   m.volume = parseInt(e.target.value, 10);
   e.target.nextElementSibling.textContent = m.volume + '%';
@@ -1429,26 +1586,79 @@ $('#mediaList').addEventListener('input', e => {
   drawWave();
   commitSoon();
 });
-$('#mediaList').addEventListener('change', e => {
-  const card = e.target.closest('.media-card');
-  const m = card && P.media.find(x => x.id === card.dataset.id);
-  if (!m || e.target.dataset.m !== 'offset') return;
-  const t = parseTime(e.target.value);
-  if (!Number.isFinite(t) || t < 0) { e.target.value = fmtTime(m.offset || 0); return toast('時間格式例如 00:05.000', true); }
-  m.offset = t;
+
+$('#segList').addEventListener('click', e => {
+  const card = e.target.closest('.seg-card');
+  if (!card) return;
+  const id = card.dataset.seg;
+  const i = P.segments.findIndex(g => g.id === id);
+  const b = e.target.closest('button[data-s]');
+  if (!b) {
+    if (e.target.closest('input, select')) return;
+    if (S.selSeg !== id) {
+      selectSegment(id, { scroll: false });
+      const sg = S.segs.find(x => x.id === id);
+      if (sg && (player.currentTime < sg.start || player.currentTime >= sg.end)) seek(sg.start + 0.001);
+    }
+    return;
+  }
+  switch (b.dataset.s) {
+    case 'up': moveSegment(i, i - 1); break;
+    case 'down': moveSegment(i, i + 1); break;
+    case 'merge': mergeWithPrev(i); break;
+    case 'del': removeSegment(id); break;
+    case 'rmItem': {
+      const itId = b.closest('.seg-item').dataset.item;
+      commit();
+      P.segments[i].items = P.segments[i].items.filter(it => it.id !== itId);
+      afterMediaChange();
+      break;
+    }
+  }
+});
+$('#segList').addEventListener('change', e => {
+  const el = e.target;
+  const card = el.closest('.seg-card');
+  const g = card && segById(card.dataset.seg);
+  if (!g || !el.dataset.s) return;
+  const k = el.dataset.s;
+  if (k === 'layout' || k === 'fit') { commit(); g[k] = el.value; afterMediaChange(); return; }
+  if (k === 'addItem') {
+    if (!el.value) return;
+    commit();
+    g.items.push({ id: newId('i'), mid: el.value, in: 0, len: null, offset: 0 });
+    if (g.items.length === 2 && g.layout === 'grid') g.layout = P.grid.layout;
+    S.selSeg = g.id;
+    afterMediaChange();
+    return;
+  }
+  const it = g.items.find(x => x.id === el.closest('.seg-item').dataset.item);
+  const m = it && mediaById(it.mid);
+  if (!m) return;
+  const v = el.value.trim();
+  let t = parseTime(v);
+  if (k === 'len' && (!v || v === '到結尾')) t = null;
+  else if (!Number.isFinite(t) || t < 0) { renderMediaPanel(); return toast('時間格式例如 00:05.000', true); }
+  commit();
+  if (k === 'in') {
+    it.in = clamp(t, 0, Math.max(0, m.duration - MIN_LEN));
+    if (it.len != null) it.len = Math.min(it.len, m.duration - it.in);
+  } else if (k === 'len') {
+    it.len = t == null || t >= m.duration - it.in - 1e-3 ? null : Math.max(MIN_LEN, t);
+  } else if (k === 'offset') it.offset = t;
   afterMediaChange();
 });
-for (const r of $$('input[name="mode"]')) r.addEventListener('change', () => setMode(r.value));
-$('#gridLayout').addEventListener('change', e => { P.grid.layout = e.target.value; afterMediaChange(); });
-$('#gridFit').addEventListener('change', e => { P.grid.fit = e.target.value; afterMediaChange(); });
+
 $('#gridGap').addEventListener('input', e => {
   P.grid.gap = parseFloat(e.target.value);
   e.target.nextElementSibling.textContent = P.grid.gap + '%';
   computeLayers(); syncMediaElements(); requestRender(); commitSoon();
 });
-$('#gridBg').addEventListener('input', e => { P.grid.bg = e.target.value; syncMediaElements(); commitSoon(); });
+$('#gridBg').addEventListener('input', e => { P.grid.bg = e.target.value; syncLayers(false); commitSoon(); });
 $('#canvasPreset').addEventListener('change', e => { P.canvas.preset = e.target.value; afterMediaChange(); });
 $('#addMediaBtn').addEventListener('click', () => $('#videoInput').click());
+$('#splitSegBtn').addEventListener('click', splitSegment);
+$('#splitBtn').addEventListener('click', splitSegment);
 
 // =====================================================================
 // 音樂 / 音效：資料、匯入、內建素材庫
@@ -1702,9 +1912,8 @@ function renderFxPanel() {
     const out = el.nextElementSibling;
     if (out && out.tagName === 'OUTPUT') out.textContent = P.fx[el.dataset.fx] + ' 秒';
   }
-  const seq = P.mode === 'sequence';
-  $('#transBox').classList.toggle('disabled', !seq || P.media.length < 2);
-  $('#transHint').textContent = !seq ? '轉場只用在「前後接續」模式。' : P.media.length < 2 ? '加入兩支以上的影片才會有轉場。' : '';
+  $('#transBox').classList.toggle('disabled', S.segs.length < 2);
+  $('#transHint').textContent = S.segs.length < 2 ? '有兩個以上的段落才會有轉場（轉場用在段落與段落之間）。' : '轉場用在段落與段落之間。';
   $('#lookList').innerHTML = P.media.length ? P.media.map((m, i) => `<div class="media-card look-card" data-id="${m.id}">
       <div class="mc-head"><span class="mc-idx">${i + 1}</span><span class="mc-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span></div>
       <div class="mc-row"><span class="muted">濾鏡</span><select data-l="look">${LOOKS.map(([k, l]) => `<option value="${k}"${m.look === k ? ' selected' : ''}>${l}</option>`).join('')}</select>
@@ -1887,7 +2096,7 @@ async function computeMediaPeaks(rt) {
     const input = new MB.Input({ source: new MB.BlobSource(rt.file), formats: MB.ALL_FORMATS });
     const track = await input.getPrimaryAudioTrack();
     if (!track || !(await track.canDecode())) { rt.peaksState = 'none'; return; }
-    const peaks = new Float32Array(Math.ceil((rt.el.duration || 1) * WAVE_RATE) + 1);
+    const peaks = new Float32Array(Math.ceil((rt.duration || 1) * WAVE_RATE) + 1);
     rt.peaks = peaks;
     const sink = new MB.AudioSampleSink(track);
     let buf = new Float32Array(0);
@@ -1989,18 +2198,22 @@ function renderTimeline() {
   }
   $('#tlLabels .lbl[data-row="wave"]').style.height = $('#rowWave').offsetHeight + 'px';
 
-  // 素材列：前後接續時排成一列，多窗格時每支影片一列
+  // 素材列：每個段落一塊背景，段落中的每支影片一列
   {
     const row = $('#rowMedia');
-    const grid = P.mode === 'grid';
-    const h = (grid ? Math.max(1, S.layers.length) : 1) * LANE_H + 4;
+    const lanes = Math.max(1, ...S.segs.map(g => g.n));
+    const h = lanes * LANE_H + 4;
     row.style.height = h + 'px';
     $('#tlLabels .lbl[data-row="media"]').style.height = h + 'px';
-    row.innerHTML = S.layers.map((L, i) => {
+    const bg = S.segs.map((sg, i) =>
+      `<div class="seg-bg${S.selSeg === sg.id ? ' sel' : ''}${i % 2 ? ' alt' : ''}" style="left:${timeToX(sg.start)}px;width:${Math.max(2, timeToX(sg.dur))}px"></div>`).join('');
+    row.innerHTML = bg + S.layers.map(L => {
       const missing = !S.files.has(L.m.id);
-      const cls = (missing ? ' missing' : '') + (S.selMedia === L.m.id ? ' sel' : '') + (i % 2 ? ' alt' : '') + (grid ? ' movable' : '');
-      const tip = `${L.m.name}\n${fmtTime(L.start)} → ${fmtTime(L.start + L.dur)}` + (grid ? '\n拖曳可調整開始時間' : '') + (missing ? '\n⚠ 尚未開啟這個檔案' : '');
-      return `<div class="blk media${cls}" data-kind="media" data-id="${L.m.id}" style="left:${timeToX(L.start)}px;width:${Math.max(3, timeToX(L.dur))}px;top:${2 + (grid ? i : 0) * LANE_H}px" title="${escapeHtml(tip)}">${missing ? '⚠ ' : ''}${i + 1}. ${escapeHtml(L.m.name)}</div>`;
+      const multi = S.segs[L.segIdx].n > 1;
+      const cls = (missing ? ' missing' : '') + (S.selSeg === L.seg.id ? ' sel' : '') + (L.segIdx % 2 ? ' alt' : '') + (multi ? ' movable' : '');
+      const tip = `段落 ${L.segIdx + 1}：${L.m.name}\n時間軸 ${fmtTime(L.start)} → ${fmtTime(L.start + L.dur)}\n影片 ${fmtTime(L.in)} → ${fmtTime(L.in + L.dur)}` +
+        '\n拖左右邊緣可以修剪頭尾' + (multi ? '，拖中間調整延後出現的時間' : '') + (missing ? '\n⚠ 尚未開啟這個檔案' : '');
+      return `<div class="blk media${cls}" data-kind="media" data-id="${L.key}" data-seg="${L.seg.id}" style="left:${timeToX(L.start)}px;width:${Math.max(3, timeToX(L.dur))}px;top:${2 + L.lane * LANE_H}px" title="${escapeHtml(tip)}">${missing ? '⚠ ' : ''}${L.segIdx + 1}・${escapeHtml(L.m.name)}</div>`;
     }).join('');
   }
 
@@ -2103,9 +2316,11 @@ function drawWave() {
       const vol = (L.m.volume ?? 100) / 100 * orig;
       if (!vol) continue;
       const p = rt.peaks;
-      let a = Math.floor((t0 - L.start) * WAVE_RATE);
-      let b = Math.max(a + 1, Math.floor((t1 - L.start) * WAVE_RATE));
-      if (b <= 0 || a >= p.length) continue;
+      const l0 = Math.max(0, t0 - L.start), l1 = Math.min(L.dur, t1 - L.start);
+      if (l1 <= l0) continue;
+      let a = Math.floor((L.in + l0) * WAVE_RATE);
+      let b = Math.max(a + 1, Math.floor((L.in + l1) * WAVE_RATE));
+      if (a >= p.length) continue;
       a = Math.max(0, a); b = Math.min(p.length, b);
       for (let i = a; i < b; i++) { const v = p[i] * vol; if (v > m) m = v; }
     }
@@ -2165,15 +2380,18 @@ tlInner.addEventListener('pointerdown', e => {
   const x = e.clientX - r.left;
   const blk = e.target.closest('.blk');
   if (blk && blk.dataset.kind === 'media') {
-    const m = P.media.find(v => v.id === blk.dataset.id);
-    if (!m) return;
-    if (P.mode === 'grid') {
-      tlDrag = { mode: 'media', id: m.id, x0: x, o0: m.offset || 0, moved: false };
+    const L = S.layers.find(v => v.key === blk.dataset.id);
+    if (!L) return;
+    const br = blk.getBoundingClientRect();
+    const edge = Math.min(8, br.width / 4);
+    const side = e.clientX - br.left < edge ? 'l' : br.right - e.clientX < edge ? 'r' : '';
+    if (side || S.segs[L.segIdx].n > 1) {
+      tlDrag = { mode: 'media', side: side || 'm', key: L.key, x0: x, in0: L.in, len0: L.dur, off0: L.it.offset || 0, segStart: L.segStart, moved: false };
     } else {
       tlDrag = { mode: 'seek' };
       seek(xToTime(x));
     }
-    selectMedia(m.id);
+    selectSegment(L.seg.id);
     tlInner.setPointerCapture(e.pointerId);
     e.preventDefault();
     return;
@@ -2199,22 +2417,41 @@ tlInner.addEventListener('pointermove', e => {
   const x = e.clientX - r.left;
   if (!tlDrag) {
     const blk = e.target.closest('.blk');
-    if (blk && blk.dataset.kind !== 'media') {
+    if (blk) {
       const br = blk.getBoundingClientRect();
       const edge = Math.min(8, br.width / 4);
-      blk.style.cursor = (e.clientX - br.left < edge || br.right - e.clientX < edge) ? 'ew-resize' : 'grab';
+      const onEdge = e.clientX - br.left < edge || br.right - e.clientX < edge;
+      blk.style.cursor = onEdge ? 'ew-resize' : blk.dataset.kind !== 'media' || blk.classList.contains('movable') ? 'grab' : 'pointer';
     }
     return;
   }
   if (tlDrag.mode === 'seek') { seek(xToTime(x)); return; }
   if (tlDrag.mode === 'media') {
-    const m = P.media.find(v => v.id === tlDrag.id);
-    if (!m || (Math.abs(x - tlDrag.x0) < 2 && !tlDrag.moved)) return;
+    const L = S.layers.find(v => v.key === tlDrag.key);
+    if (!L || (Math.abs(x - tlDrag.x0) < 2 && !tlDrag.moved)) return;
     tlDrag.moved = true;
-    let o = Math.max(0, tlDrag.o0 + xToTime(x - tlDrag.x0));
-    if (Math.abs(timeToX(o) - timeToX(player.currentTime)) < 6) o = player.currentTime;
-    if (timeToX(o) < 6) o = 0;
-    m.offset = Math.round(o * 1000) / 1000;
+    const it = L.it, m = L.m;
+    const dt = xToTime(x - tlDrag.x0);
+    const r3 = v => Math.round(v * 1000) / 1000;
+    if (tlDrag.side === 'm') {
+      // 多窗格：調整這支影片在段落中延後多久出現
+      let o = Math.max(0, tlDrag.off0 + dt);
+      const abs = tlDrag.segStart + o;
+      if (Math.abs(timeToX(abs) - timeToX(player.currentTime)) < 6) o = Math.max(0, player.currentTime - tlDrag.segStart);
+      if (timeToX(o) < 6) o = 0;
+      it.offset = r3(o);
+    } else if (tlDrag.side === 'r') {
+      // 修剪結尾
+      const full = m.duration - tlDrag.in0;
+      const len = clamp(tlDrag.len0 + dt, MIN_LEN, full);
+      it.len = len >= full - 1e-3 ? null : r3(len);
+    } else {
+      // 修剪開頭：影片從比較後面開始播，段落變短
+      const d = clamp(dt, -tlDrag.in0, tlDrag.len0 - MIN_LEN);
+      it.in = r3(tlDrag.in0 + d);
+      const len = tlDrag.len0 - d;
+      it.len = it.in + len >= m.duration - 1e-3 ? null : r3(len);
+    }
     computeLayers();
     renderTimeline();
     syncLayers(true);
@@ -3251,14 +3488,14 @@ class AudioReader {
       this.L = nl; this.R = nr;
     }
   }
-  /** 把 s0 開始的 n 個輸出取樣（輸出取樣率 outRate）乘上音量後加進 data（平面立體聲） */
-  mixInto(data, n, s0, outRate, gain, dur) {
+  /** 把 s0 開始的 n 個輸出取樣（輸出取樣率 outRate）乘上音量後加進 data（平面立體聲）；inOff = 從影片第幾秒開始 */
+  mixInto(data, n, s0, outRate, gain, dur, inOff = 0) {
     const L = this.L, R = this.R, len = L.length;
     if (!len) return;
     for (let i = 0; i < n; i++) {
       const st = s0 + i / outRate;
       if (st < 0 || st >= dur) continue;
-      const pos = (st - this.bufStart) * this.rate;
+      const pos = (st + inOff - this.bufStart) * this.rate;
       const i0 = Math.floor(pos);
       if (i0 < 0 || i0 >= len) continue;
       const i1 = i0 + 1 < len ? i0 + 1 : i0;
@@ -3342,7 +3579,7 @@ async function exportVideo(opt, fileHandle, onProgress) {
   const cuts = mergedCuts();
   const total = ranges.reduce((a, [s, e]) => a + (e - s), 0) || 1;
   const renderOpt = { primary: opt.primary, secondary: opt.secondary, subs: opt.subs, cmts: opt.cmts, editor: false };
-  const bg = P.mode === 'grid' ? P.grid.bg : '#000000';
+
 
   let vDone = 0, aDone = 0;
   const report = () => onProgress(Math.min(vDone, audioSource ? aDone : vDone) / total);
@@ -3360,16 +3597,25 @@ async function exportVideo(opt, fileHandle, onProgress) {
         for (let k = 0; k < n; k++) {
           if (job.cancelled) return;
           const T = a + k / fps;
-          ctx.fillStyle = bg;
+          const cur = segAt(T);
+          ctx.fillStyle = cur && cur.n > 1 ? P.grid.bg : '#000000';
           ctx.fillRect(0, 0, W, H);
           for (const vl of vls) {
+            if (vl.closed) continue;
+            if (T >= vl.L.segEnd && !(cur && cur.id === vl.L.seg.id)) {
+              // 段落結束：釋放解碼器
+              vl.closed = true;
+              await vl.reader.close().catch(() => {});
+              continue;
+            }
+            if (!cur || cur.id !== vl.L.seg.id) continue;
             let local = T - vl.L.start;
             if (local < 0) continue;
             if (local >= vl.L.dur) {
-              if (!vl.L.hold) continue;
+              if (!vl.L.hold && T < S.duration - 1e-3) continue;
               local = Math.max(0, vl.L.dur - 0.001);
             }
-            const c = await vl.reader.frameAt(local);
+            const c = await vl.reader.frameAt(vl.L.in + local);
             if (!c) continue;
             if (vl.filter !== 'none') ctx.filter = vl.filter;
             ctx.drawImage(c, vl.x, vl.y, vl.w, vl.h);
@@ -3395,7 +3641,7 @@ async function exportVideo(opt, fileHandle, onProgress) {
       const buf = clipBuf(a);
       return { a, rate: buf.sampleRate, L: buf.getChannelData(0), R: buf.getChannelData(buf.numberOfChannels > 1 ? 1 : 0) };
     });
-    const fxOn = P.fx.fadeIn > 0 || P.fx.fadeOut > 0 || (P.fx.trans === 'black' && P.mode === 'sequence' && S.layers.length > 1);
+    const fxOn = P.fx.fadeIn > 0 || P.fx.fadeOut > 0 || (P.fx.trans === 'black' && S.segs.length > 1);
     let music = new Float32Array(0);
     const CHUNK = 0.5;
     let outFrames = 0;
@@ -3409,9 +3655,11 @@ async function exportVideo(opt, fileHandle, onProgress) {
           const data = new Float32Array(n * 2);
           for (const al of als) {
             const s0 = c0 - al.L.start, s1 = c1 - al.L.start;
-            if (s1 <= 0 || s0 >= al.L.dur) continue;
-            await al.reader.ensure(Math.max(0, s0), Math.min(al.L.dur, s1));
-            al.reader.mixInto(data, n, s0, OUT_RATE, al.gain, al.L.dur);
+            if (al.closed || s1 <= 0) continue;
+            if (s0 >= al.L.dur) { al.closed = true; await al.reader.close().catch(() => {}); continue; }
+            const inOff = al.L.in;
+            await al.reader.ensure(inOff + Math.max(0, s0), inOff + Math.min(al.L.dur, s1));
+            al.reader.mixInto(data, n, s0, OUT_RATE, al.gain, al.L.dur, inOff);
           }
           // 音樂 / 音效另外混，轉場時只壓低影片原音
           if (music.length < n * 2) music = new Float32Array(n * 2); else music.fill(0, 0, n * 2);
@@ -3599,6 +3847,7 @@ document.addEventListener('keydown', e => {
     case 'i': case 'I': setMark('in'); break;
     case 'o': case 'O': setMark('out'); break;
     case 'x': case 'X': cutRange(); break;
+    case 's': case 'S': splitSegment(); break;
     case '[': setSelectedEdge('start'); break;
     case ']': setSelectedEdge('end'); break;
     case 'Enter': if (S.sel) { e.preventDefault(); focusEditorText(); } break;
@@ -3624,11 +3873,12 @@ new ResizeObserver(() => { renderTimeline(); }).observe(tlScroll);
 
 if (!MB) toast('找不到 lib/mediabunny 檔案：波形與影片輸出功能無法使用', true);
 computeLayers();
+segSnapshot();
 renderAudioLibrary();
 renderAll();
 layoutStage();
 loadStoredFonts();
 
 // 測試用
-window.__editor = { get P() { return P; }, S, player, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
+window.__editor = { get P() { return P; }, S, player, afterMediaChange, splitSegment, mergeWithPrev, moveSegment, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
 })();

@@ -522,3 +522,31 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
   #panel { border-left: none; border-top: 1px solid var(--border); flex: none; }
   .tab { overflow: visible; }
 }
+
+/* ================= 段落 ================= */
+.seg-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+.seg-card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.seg-card .mc-head { flex-wrap: nowrap; }
+.seg-card .mc-head button { padding: 1px 6px; white-space: nowrap; }
+.seg-range { font-size: 12px; margin-top: 2px; }
+.seg-no { font-weight: 700; }
+.seg-kind { font-size: 12px; padding: 0 6px; border-radius: 4px; background: var(--panel-3); color: var(--muted); }
+.seg-card .mc-row select { flex: 1; min-width: 0; font-size: 13px; padding: 2px 6px; }
+.seg-item { border-top: 1px dashed var(--border); margin-top: 6px; padding-top: 4px; }
+.seg-item .mc-row { margin-top: 2px; }
+.seg-item .mc-row button { padding: 0 7px; }
+.seg-times { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; font-size: 12.5px; color: var(--muted); }
+.seg-times label { display: flex; align-items: center; gap: 4px; }
+.seg-times input { width: 92px; font-size: 12.5px; padding: 2px 6px; }
+.seg-add { color: var(--muted); }
+.muted.small { font-size: 12px; white-space: nowrap; }
+#rowMedia .seg-bg { position: absolute; top: 0; bottom: 0; background: rgba(255, 255, 255, 0.025); border-left: 1px solid rgba(255, 255, 255, 0.18); pointer-events: none; }
+#rowMedia .seg-bg.alt { background: rgba(255, 255, 255, 0.05); }
+#rowMedia .seg-bg.sel { background: rgba(79, 140, 255, 0.12); }

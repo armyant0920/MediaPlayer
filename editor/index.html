@@ -59,6 +59,7 @@
         <button id="markOutBtn" title="設定出點 (O)">出點 O</button>
         <button id="cutBtn" title="剪掉入點到出點之間的片段 (X)">✂ 剪掉區間</button>
         <button id="keepBtn" title="只保留入點到出點之間，其他剪掉">只保留區間</button>
+        <button id="splitBtn" title="在播放頭位置把段落切成兩段 (S)">✂ 分割段落</button>
         <label title="預覽播放時自動跳過剪掉的片段"><input type="checkbox" id="skipCutsChk" checked> 跳過剪掉片段</label>
         <span class="spacer"></span>
         <button id="zoomOutBtn" title="縮小時間軸 (-)">−</button>
@@ -106,26 +107,23 @@
       </nav>
 
       <div class="tab" id="tab-media">
-        <div class="seg">
-          <label><input type="radio" name="mode" value="sequence"> 前後接續</label>
-          <label><input type="radio" name="mode" value="grid"> 多窗格同畫面</label>
+        <h3 class="first">段落（依序播放）</h3>
+        <p class="hint">影片由一個個段落前後接成。段落裡放一支影片＝單一畫面；放兩支以上＝多窗格同畫面。
+          用「✂ 分割」(<kbd>S</kbd>) 在播放頭把段落切開，用「⤒ 合併」把兩段變成同一個畫面，也可以在段落裡「再放一支影片」。</p>
+        <div class="tab-actions">
+          <button class="primary" id="addMediaBtn">＋ 加入影片</button>
+          <button id="splitSegBtn" title="在播放頭位置把段落切成兩段 (S)">✂ 在播放頭分割段落</button>
         </div>
-        <p class="hint" id="modeHint"></p>
-        <div class="tab-actions"><button class="primary" id="addMediaBtn">＋ 加入影片</button></div>
-        <div id="mediaList"></div>
+        <div id="segList"></div>
         <div id="gridSettings" hidden>
-          <h3>多窗格版面</h3>
+          <h3>多窗格共用設定</h3>
           <div class="form-grid">
-            <label>版面</label><select id="gridLayout"></select>
-            <label>畫面填法</label>
-            <select id="gridFit">
-              <option value="cover">填滿窗格（邊緣會裁切）</option>
-              <option value="contain">完整顯示（可能有黑邊）</option>
-            </select>
             <label>窗格間距</label><div class="range"><input type="range" id="gridGap" min="0" max="5" step="0.25"><output></output></div>
             <label>背景顏色</label><input type="color" id="gridBg">
           </div>
         </div>
+        <h3>影片素材</h3>
+        <div id="mediaList"></div>
         <h3>輸出畫面尺寸</h3>
         <select id="canvasPreset"></select>
         <p class="hint">音量超過 100% 只會套用在輸出的影片上，預覽最多 100%。想換成別的音樂，到「音訊」分頁把原音關掉再加入音樂。</p>
@@ -356,7 +354,7 @@
       <h2>使用說明</h2>
       <h3>基本流程</h3>
       <ol class="steps">
-        <li>加入影片（取得授權的檔案）。多支影片可在「素材」分頁選擇「前後接續」或「多窗格同畫面」，並調整順序、音量與開始時間。</li>
+        <li>加入影片（取得授權的檔案）。每支影片會成為一個段落，依序播放；在「素材」分頁可以調整段落順序、分割段落，或把兩段合併成多窗格同畫面。</li>
         <li>在「字幕」分頁逐句新增字幕：播放到開始的地方按 <kbd>N</kbd>，打字，按 <kbd>Enter</kbd> 接著下一句。</li>
         <li>用 <kbd>[</kbd> <kbd>]</kbd> 把選取的字幕開始 / 結束對齊到目前播放位置，或在時間軸上直接拖曳。</li>
         <li>在「註解」分頁加上你自己的說明文字框，在畫面上拖曳擺放位置。</li>
@@ -375,6 +373,7 @@
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>選取項目的開始 / 結束設為目前位置</td></tr>
         <tr><td><kbd>Enter</kbd></td><td>編輯選取的項目；在字幕文字框中按 Enter 跳到下一句（<kbd>Shift</kbd>+<kbd>Enter</kbd> 換行）</td></tr>
         <tr><td><kbd>I</kbd> <kbd>O</kbd> <kbd>X</kbd></td><td>設定入點、出點、剪掉區間</td></tr>
+        <tr><td><kbd>S</kbd></td><td>在播放頭位置分割段落</td></tr>
         <tr><td><kbd>Delete</kbd></td><td>刪除選取的項目</td></tr>
         <tr><td><kbd>Esc</kbd></td><td>取消選取 / 清除入出點 / 離開文字框</td></tr>
         <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></td><td>復原 / 重做</td></tr>
