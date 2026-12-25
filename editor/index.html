@@ -211,21 +211,82 @@
           <button id="addLangBtn">加入語言</button>
         </div>
 
+        <h3>AI 設定</h3>
+        <div class="form-grid">
+          <label>翻譯方式</label>
+          <select id="aiMode">
+            <option value="chat">AI 聊天訂閱（複製貼上）</option>
+            <option value="local">瀏覽器內建翻譯（本機，不上傳）</option>
+          </select>
+          <label class="ai-chat-only">我用的 AI</label>
+          <select id="aiService" class="ai-chat-only">
+            <option value="claude">Claude</option>
+            <option value="chatgpt">ChatGPT</option>
+            <option value="gemini">Gemini</option>
+            <option value="other">其他 AI 聊天</option>
+          </select>
+        </div>
+        <p class="hint" id="aiModeHint"></p>
+
+        <h3>隱私：AI 會看到什麼</h3>
+        <div class="privacy-note">🛡 影片、聲音、畫面<b>永遠不會</b>送出。AI 只會看到下面範圍內的字幕／註解文字，而且使用聊天訂閱時，要由你自己貼過去才會送出。</div>
+        <div class="form-grid">
+          <label>內容</label>
+          <div class="check-list">
+            <label class="inline"><input type="checkbox" data-ai="subs"> 字幕</label>
+            <label class="inline"><input type="checkbox" data-ai="cmts"> 註解</label>
+          </div>
+          <label>時間範圍</label>
+          <div class="inline-row">
+            <select data-ai="range">
+              <option value="all">整支影片</option>
+              <option value="seg">目前播放頭所在的段落</option>
+              <option value="custom">自訂時間</option>
+            </select>
+            <span id="aiRangeCustom" class="inline-row" hidden>
+              <input data-ai="from" class="mono" size="8" placeholder="00:00"> 到 <input data-ai="to" class="mono" size="8" placeholder="01:00">
+            </span>
+          </div>
+          <label>遮蔽詞</label>
+          <div>
+            <textarea data-ai="masks" rows="3" placeholder="一行一個，例如：&#10;王小明&#10;台北市信義區&#10;王小明 = Wang Xiao-ming"></textarea>
+            <div class="hint" style="margin:4px 0 0">人名、地名、公司名等會換成 ⟦1⟧、⟦2⟧ 這樣的代號再送出，套用翻譯時自動換回。寫成「原文 = 譯名」時，譯文會換成你指定的寫法。</div>
+          </div>
+          <label>🔒 不給 AI</label>
+          <div class="muted" id="aiPrivateInfo"></div>
+        </div>
+
         <h3>翻譯</h3>
-        <p class="hint">AI 自動翻譯之後會直接接進來。目前可以先用「複製 → 貼到任何 AI 聊天（ChatGPT、Claude…）→ 貼回結果」的方式批次翻譯，字幕與註解會一起處理。</p>
         <div class="form-grid">
           <label>來源語言</label><select id="trSource"></select>
           <label>翻譯成</label><div id="trTargets" class="check-list"></div>
           <label></label><label class="inline"><input type="checkbox" id="trOnlyMissing" checked> 只翻譯還沒填的項目</label>
         </div>
-        <div class="row-form">
-          <button class="primary" id="trCopyBtn">① 複製給 AI 的翻譯請求</button>
+        <div id="trChatBox">
+          <div class="row-form">
+            <button class="primary" id="trCopyBtn">① 產生翻譯請求（先預覽）</button>
+          </div>
+          <div id="trPreview" hidden>
+            <div class="tr-stats" id="trStats"></div>
+            <textarea id="trPreviewText" rows="7" readonly></textarea>
+            <div class="row-form">
+              <button class="primary" id="trDoCopyBtn">複製</button>
+              <button id="trCopyOpenBtn">複製並開啟 Claude</button>
+              <span class="muted">上面就是 AI 會看到的全部內容</span>
+            </div>
+          </div>
+          <textarea id="trPaste" rows="5" placeholder="② 把 AI 回覆的內容整段貼在這裡"></textarea>
+          <div class="row-form">
+            <button class="primary" id="trApplyBtn">③ 套用翻譯</button>
+          </div>
         </div>
-        <textarea id="trPaste" rows="5" placeholder="② 把 AI 回覆的內容整段貼在這裡"></textarea>
-        <div class="row-form">
-          <button class="primary" id="trApplyBtn">③ 套用翻譯</button>
-          <span id="trStatus" class="muted"></span>
+        <div id="trLocalBox" hidden>
+          <div class="row-form">
+            <button class="primary" id="trLocalBtn">開始本機翻譯</button>
+            <button id="trLocalStop" hidden>停止</button>
+          </div>
         </div>
+        <div class="row-form"><span id="trStatus" class="muted"></span></div>
       </div>
 
       <div class="tab" id="tab-style" hidden>

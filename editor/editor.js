@@ -85,6 +85,8 @@ function newProject() {
     subtitles: [],
     comments: [],
     cuts: [],
+    // 交給 AI 翻譯時的隱私設定：哪些內容、哪段時間、哪些詞先遮蔽成代號
+    ai: { subs: true, cmts: true, range: 'all', from: '', to: '', masks: '' },
     style: {
       sub: {
         size: 5.5, color: '#ffffff', outline: '#000000', outlineW: 14,
@@ -364,6 +366,7 @@ function normalizeProject() {
   }
   P.mix = Object.assign({}, d.mix, P.mix);
   P.fx = Object.assign({}, d.fx, P.fx);
+  P.ai = Object.assign({}, d.ai, P.ai);
   P.style = { sub: Object.assign({}, d.style.sub, P.style && P.style.sub), cmt: Object.assign({}, d.style.cmt, P.style && P.style.cmt) };
   for (const c of P.comments) {
     c.x ??= 0.5; c.y ??= 0.2; c.w ??= 0.42; c.size ??= 1; c.theme ??= 'dark';
@@ -2697,7 +2700,9 @@ function clampClip(a) {
 function editorHtml(kind, it) {
   const idx = itemsOf(kind).indexOf(it) + 1;
   const title = kind === 'sub' ? `字幕 #${idx}` : kind === 'cmt' ? `註解 #${idx}` : kind === 'aud' ? `${it.src === 'gen' ? '♪' : '🎵'} ${escapeHtml(it.name)}` : `剪掉的片段 #${idx}`;
-  let h = `<div class="ec-head"><span>${title}</span><span class="spacer"></span>
+  const priv = kind === 'sub' || kind === 'cmt'
+    ? `<label class="inline ec-private" title="勾選後，這一筆不會出現在給外部 AI 的翻譯請求裡"><input type="checkbox" data-f="private"${it.private ? ' checked' : ''}> 🔒 不給 AI</label>` : '';
+  let h = `<div class="ec-head"><span>${title}</span>${priv}<span class="spacer"></span>
     <span class="muted mono" data-f="len">${(it.end - it.start).toFixed(2)}s</span></div>
     <div class="time-row">
       <span class="muted">開始</span><input data-f="start" value="${fmtTime(it.start)}"><button data-a="setStart" title="設為目前位置 ([)">⤓ 目前</button>
@@ -2762,7 +2767,13 @@ function bindEditor(card) {
     const it = selectedItem();
     if (!it) return;
     const el = e.target;
-    if (el.dataset.lang) {
+    if (el.dataset.f === 'private') {
+      if (el.checked) it.private = true; else delete it.private;
+      commit();
+      renderLists();
+      renderAiPanel();
+      hideTrPreview();
+    } else if (el.dataset.lang) {
       it.text[el.dataset.lang] = el.value;
       requestRender();
       updateListItemText(it);
@@ -2896,7 +2907,7 @@ function listItemHtml(kind, it, i) {
   const miss = P.languages.length > 1 ? missingLangs(it) : [];
   const isSel = S.sel && S.sel.kind === kind && S.sel.id === it.id;
   return `<li data-kind="${kind}" data-id="${it.id}" class="${isSel ? 'sel' : ''}">
-    <span class="t">${i + 1}<br>${fmtTime(it.start)}</span>
+    <span class="t">${i + 1}${it.private ? ' <span title="不給 AI">🔒</span>' : ''}<br>${fmtTime(it.start)}</span>
     <span class="x${txt ? '' : ' empty'}">${escapeHtml(txt.replace(/\n/g, ' ') || '（空白）')}</span>
     <span class="miss">${miss.length ? '缺：' + miss.map(c => escapeHtml(langName(c))).join('、') : ''}</span>
   </li>`;
@@ -3049,53 +3060,209 @@ $('#langTable').addEventListener('click', e => {
   commit();
   renderAll();
 });
-$('#trSource').addEventListener('change', renderTrTargets);
+$('#trSource').addEventListener('change', () => { renderTrTargets(); hideTrPreview(); });
+$('#trTargets').addEventListener('change', hideTrPreview);
+$('#trOnlyMissing').addEventListener('change', hideTrPreview);
 
-function buildTranslationRequest() {
+// ---------------------------------------------------------------------
+// AI 設定：一般訂閱（Claude / ChatGPT / Gemini 網頁版）沒辦法讓網頁直接呼叫，
+// 所以用「預覽 → 複製 → 自己貼過去 → 貼回結果」；也可以用瀏覽器內建的本機翻譯。
+// 這兩個選項是個人偏好，存在這台電腦的瀏覽器裡，不寫進專案檔。
+// ---------------------------------------------------------------------
+const AI_SERVICES = {
+  claude: { name: 'Claude', url: 'https://claude.ai/new' },
+  chatgpt: { name: 'ChatGPT', url: 'https://chatgpt.com/' },
+  gemini: { name: 'Gemini', url: 'https://gemini.google.com/app' },
+  other: { name: 'AI 聊天', url: '' },
+};
+const AI_PREF_KEY = 'mlsub.ai';
+const aiPrefs = { mode: 'chat', service: 'claude' };
+try { Object.assign(aiPrefs, JSON.parse(store.get(AI_PREF_KEY) || '{}')); } catch { /* 用預設值 */ }
+if (!['chat', 'local'].includes(aiPrefs.mode)) aiPrefs.mode = 'chat';
+if (!AI_SERVICES[aiPrefs.service]) aiPrefs.service = 'claude';
+const saveAiPrefs = () => store.set(AI_PREF_KEY, JSON.stringify({ mode: aiPrefs.mode, service: aiPrefs.service }));
+const hasLocalTranslator = () => 'Translator' in self;
+
+let lastTrReq = null;               // 最近一次產生的翻譯請求（套用時用它的遮蔽詞換回原文）
+
+function renderAiPanel() {
+  const local = aiPrefs.mode === 'local';
+  const svc = AI_SERVICES[aiPrefs.service];
+  $('#aiMode').value = aiPrefs.mode;
+  $('#aiService').value = aiPrefs.service;
+  for (const el of $$('.ai-chat-only')) el.hidden = local;
+  $('#trChatBox').hidden = local;
+  $('#trLocalBox').hidden = !local;
+  $('#trCopyOpenBtn').hidden = !svc.url;
+  $('#trCopyOpenBtn').textContent = `複製並開啟 ${svc.name}`;
+  $('#aiModeHint').textContent = local
+    ? (hasLocalTranslator()
+      ? '用 Chrome 內建的翻譯模型在你的電腦上翻譯，文字完全不會離開電腦。第一次翻譯某個語言時會下載語言包。品質比大型 AI 略差，適合先翻出初稿再自己潤飾。'
+      : '⚠ 這個瀏覽器沒有內建翻譯功能（需要電腦版 Chrome 138 以上）。請改用「AI 聊天訂閱」。')
+    : `適合有 ${svc.name} 一般訂閱、沒有 API 的人。網頁沒辦法登入你的訂閱帳號，所以流程是：產生請求並確認內容 → 複製貼到 ${svc.name} 的對話 → 把回覆貼回來。每次送出什麼，都由你親手決定。`;
+  const a = P.ai;
+  for (const el of $$('[data-ai]')) {
+    const k = el.dataset.ai;
+    if (el.type === 'checkbox') el.checked = !!a[k];
+    else if (document.activeElement !== el) el.value = a[k] ?? '';
+  }
+  $('#aiRangeCustom').hidden = a.range !== 'custom';
+  const priv = [...P.subtitles, ...P.comments].filter(x => x.private).length;
+  $('#aiPrivateInfo').textContent = priv
+    ? `${priv} 筆字幕／註解標記為不給外部 AI，不會出現在翻譯請求裡（本機翻譯仍會處理）。`
+    : '在字幕或註解的編輯卡勾選「🔒 不給 AI」，那一筆就不會出現在翻譯請求裡。';
+}
+
+function hideTrPreview() {
+  if ($('#trPreview').hidden) return;
+  $('#trPreview').hidden = true;
+  $('#trPreviewText').value = '';
+  $('#trStatus').textContent = '';
+}
+
+$('#aiMode').addEventListener('change', e => { aiPrefs.mode = e.target.value; saveAiPrefs(); renderAiPanel(); $('#trStatus').textContent = ''; });
+$('#aiService').addEventListener('change', e => { aiPrefs.service = e.target.value; saveAiPrefs(); renderAiPanel(); });
+$('#tab-lang').addEventListener('input', e => {
+  const el = e.target.closest('[data-ai]');
+  if (!el) return;
+  const k = el.dataset.ai;
+  P.ai[k] = el.type === 'checkbox' ? el.checked : el.value;
+  if (k === 'range') $('#aiRangeCustom').hidden = P.ai.range !== 'custom';
+  hideTrPreview();                  // 設定變了，舊的預覽就不準了
+  commitSoon();
+});
+
+function aiTimeRange() {
+  const a = P.ai;
+  if (a.range === 'seg') {
+    const g = segAt(player.currentTime);
+    return g ? [g.start, g.end, `第 ${S.segs.indexOf(g) + 1} 段（${fmtTime(g.start, false)}–${fmtTime(g.end, false)}）`] : [0, Infinity, '整支影片'];
+  }
+  if (a.range === 'custom') {
+    const f = parseTime(a.from), t = parseTime(a.to);
+    const from = Number.isFinite(f) ? f : 0, to = Number.isFinite(t) ? t : Infinity;
+    return [from, to, `${fmtTime(from, false)}–${Number.isFinite(to) ? fmtTime(to, false) : '結尾'}`];
+  }
+  return [0, Infinity, '整支影片'];
+}
+
+// 依照語言、範圍與隱私設定挑出要翻譯的項目；external = 要交給外部 AI
+function collectTrItems(external) {
   const src = $('#trSource').value;
   const targets = $$('#trTargets input:checked').map(i => i.value);
-  if (!targets.length) { toast('請勾選要翻譯成哪些語言', true); return null; }
   const onlyMissing = $('#trOnlyMissing').checked;
+  const [from, to, rangeLabel] = aiTimeRange();
+  const pool = [...(P.ai.subs ? P.subtitles : []), ...(P.ai.cmts ? P.comments : [])];
   const items = [];
-  for (const x of [...P.subtitles, ...P.comments]) {
-    const txt = itemText(x, src).trim();
-    if (!txt) continue;
+  let skippedPrivate = 0;
+  for (const x of pool) {
+    const text = itemText(x, src).trim();
+    if (!text || x.end <= from || x.start >= to) continue;
     if (onlyMissing && targets.every(t => itemText(x, t).trim())) continue;
-    items.push({ id: x.id, text: txt });
+    if (external && x.private) { skippedPrivate++; continue; }
+    items.push({ x, text });
   }
-  if (!items.length) { toast(onlyMissing ? '沒有需要翻譯的項目（都已經翻好了）' : `「${langName(src)}」沒有任何文字可以翻譯`, true); return null; }
-  const targetDesc = targets.map(c => `${c} (${langName(c)})`).join(', ');
+  let error = '';
+  if (!targets.length) error = '請勾選要翻譯成哪些語言';
+  else if (!P.ai.subs && !P.ai.cmts) error = '請在「隱私」區勾選要翻譯字幕或註解';
+  else if (!items.length) error = skippedPrivate ? '範圍內的項目都標記了 🔒 不給 AI'
+    : onlyMissing ? '這個範圍內沒有需要翻譯的項目（都已經翻好了）' : `這個範圍內「${langName(src)}」沒有文字可以翻譯`;
+  return { src, targets, onlyMissing, items, skippedPrivate, rangeLabel, error };
+}
+
+// 遮蔽詞：一行一個，「原文」或「原文 = 譯文中要用的寫法」
+function parseMasks(raw) {
+  const out = [], seen = new Set();
+  for (const line of String(raw || '').split('\n')) {
+    const i = line.indexOf('=');
+    const orig = (i >= 0 ? line.slice(0, i) : line).trim();
+    const rep = i >= 0 ? line.slice(i + 1).trim() : '';
+    if (!orig || seen.has(orig.toLowerCase())) continue;
+    seen.add(orig.toLowerCase());
+    out.push({ orig, rep });
+  }
+  return out;
+}
+
+const escapeRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function makeMasker(masks) {
+  if (!masks.length) return { mask: t => t, count: 0 };
+  const index = new Map(masks.map((m, i) => [m.orig.toLowerCase(), i + 1]));
+  // 長的詞先比對，一次掃過，避免短詞把長詞或代號拆壞
+  const re = new RegExp([...masks].sort((a, b) => b.orig.length - a.orig.length).map(m => escapeRe(m.orig)).join('|'), 'gi');
+  const m = { count: 0 };
+  m.mask = t => t.replace(re, hit => { m.count++; return `⟦${index.get(hit.toLowerCase())}⟧`; });
+  return m;
+}
+
+function unmaskText(text, masks) {
+  return String(text).replace(/(?:⟦|\[\[)\s*(\d+)\s*(?:⟧|\]\])/g, (all, n) => {
+    const m = masks[n - 1];
+    return m ? (m.rep || m.orig) : all;
+  });
+}
+
+function buildTranslationRequest() {
+  const c = collectTrItems(true);
+  if (c.error) { toast(c.error, true); return null; }
+  const masks = parseMasks(P.ai.masks);
+  const masker = makeMasker(masks);
+  const items = c.items.map(({ x, text }) => ({ id: x.id, text: masker.mask(text) }));
+  const targetDesc = c.targets.map(code => `${code} (${langName(code)})`).join(', ');
   const prompt =
 `You are a professional subtitle translator.
-Translate the "text" of every item below from ${langName(src)} (${src}) into each of these languages: ${targetDesc}.
+Translate the "text" of every item below from ${langName(c.src)} (${c.src}) into each of these languages: ${targetDesc}.
 
 Rules:
 - These are video subtitles and on-screen comments. Keep translations natural, concise and easy to read on screen.
 - Keep line breaks (\\n) where reasonable. Do not merge, split, skip or reorder items.
-- Keep names, brands and numbers accurate.
+- Keep names, brands and numbers accurate.${masker.count ? `
+- Tokens like ⟦1⟧ are placeholders for names. Copy them into every translation exactly as they are.` : ''}
 - Reply with JSON only (no explanations), in exactly this shape:
 {"translations": {"<language code>": {"<item id>": "<translated text>"}}}
 
 Items (${items.length}):
 ${JSON.stringify(items, null, 1)}`;
-  return { prompt, count: items.length };
+  return {
+    prompt, masks, count: items.length, masked: masker.count, skippedPrivate: c.skippedPrivate,
+    chars: items.reduce((n, it) => n + it.text.length, 0), rangeLabel: c.rangeLabel,
+  };
 }
 
-$('#trCopyBtn').addEventListener('click', async () => {
+$('#trCopyBtn').addEventListener('click', () => {
   commit();
   const req = buildTranslationRequest();
   if (!req) return;
-  try {
-    await navigator.clipboard.writeText(req.prompt);
-    $('#trStatus').textContent = `已複製 ${req.count} 筆，請貼到 AI 聊天視窗。`;
-    toast('已複製！請貼到 ChatGPT / Claude 等 AI，再把回覆貼回下方。');
-  } catch {
-    // 剪貼簿不可用時，把內容放進文字框讓使用者手動複製
-    $('#trPaste').value = req.prompt;
-    $('#trPaste').select();
-    $('#trStatus').textContent = '無法自動複製，請手動複製上方文字框的內容（貼回 AI 的結果前請先清空）。';
-  }
+  lastTrReq = req;
+  const parts = [`共 ${req.count} 筆、${req.chars} 字`, `範圍：${req.rangeLabel}`];
+  parts.push(req.masked ? `已遮蔽 ${req.masked} 處` : (req.masks.length ? '遮蔽詞都沒有出現' : '未設定遮蔽詞'));
+  if (req.skippedPrivate) parts.push(`🔒 已排除 ${req.skippedPrivate} 筆`);
+  $('#trStats').textContent = parts.join('　·　');
+  $('#trPreviewText').value = req.prompt;
+  $('#trPreview').hidden = false;
+  $('#trStatus').textContent = '請確認上面的內容，沒問題再複製。';
 });
+
+async function copyTrPrompt(openService) {
+  const ta = $('#trPreviewText');
+  const svc = AI_SERVICES[aiPrefs.service];
+  let ok = false;
+  try { await navigator.clipboard.writeText(ta.value); ok = true; } catch {
+    ta.focus(); ta.select();
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+  }
+  if (!ok) {
+    ta.focus(); ta.select();
+    $('#trStatus').textContent = '無法自動複製，文字已全選，請按 Ctrl+C（Mac 為 ⌘C）複製。';
+    return;
+  }
+  $('#trStatus').textContent = `已複製 ${lastTrReq ? lastTrReq.count : ''} 筆。請貼到 ${svc.name} 的對話，再把回覆整段貼到下方。`;
+  toast(`已複製！請貼到 ${svc.name}，再把回覆貼回來。`);
+  if (openService && svc.url) window.open(svc.url, '_blank', 'noopener');
+}
+$('#trDoCopyBtn').addEventListener('click', () => copyTrPrompt(false));
+$('#trCopyOpenBtn').addEventListener('click', () => copyTrPrompt(true));
 
 $('#trApplyBtn').addEventListener('click', () => {
   const raw = $('#trPaste').value;
@@ -3107,6 +3274,7 @@ $('#trApplyBtn').addEventListener('click', () => {
   } catch {
     return toast('看不懂貼上的內容，請確認貼的是 AI 回覆的 JSON。', true);
   }
+  const masks = lastTrReq ? lastTrReq.masks : parseMasks(P.ai.masks);
   const tr = data.translations || data;
   let n = 0;
   const unknown = [];
@@ -3121,7 +3289,7 @@ $('#trApplyBtn').addEventListener('click', () => {
     for (const [id, text] of Object.entries(map)) {
       const it = findItem('sub', id) || findItem('cmt', id);
       if (!it) { unknown.push(id); continue; }
-      it.text[lang.code] = String(text);
+      it.text[lang.code] = unmaskText(text, masks);
       n++;
     }
   }
@@ -3129,9 +3297,64 @@ $('#trApplyBtn').addEventListener('click', () => {
   commit();
   renderAll();
   $('#trPaste').value = '';
+  hideTrPreview();
   $('#trStatus').textContent = `已套用 ${n} 筆翻譯` + (unknown.length ? `，${unknown.length} 筆找不到對應項目` : '');
   toast(`已套用 ${n} 筆翻譯`);
 });
+
+// ---------------------------------------------------------------------
+// 本機翻譯（Chrome 內建 Translator API，文字不離開電腦）
+// ---------------------------------------------------------------------
+const LOCAL_LANG = { 'zh-TW': 'zh-Hant', 'zh-HK': 'zh-Hant', 'zh-MO': 'zh-Hant', 'zh-Hant': 'zh-Hant', 'zh-CN': 'zh', 'zh-SG': 'zh', 'zh-Hans': 'zh' };
+const localLangCode = c => LOCAL_LANG[c] || c.split('-')[0].toLowerCase();
+let localRun = null;
+
+$('#trLocalBtn').addEventListener('click', async () => {
+  if (!hasLocalTranslator()) return toast('這個瀏覽器沒有內建翻譯功能（需要電腦版 Chrome 138 以上）', true);
+  if (localRun) return;
+  commit();
+  const c = collectTrItems(false);
+  if (c.error) return toast(c.error, true);
+  const status = $('#trStatus');
+  // 要在使用者按下按鈕的當下建立翻譯器（第一次需要下載語言包，必須由使用者操作觸發）
+  const makers = c.targets.map(t => self.Translator.create({
+    sourceLanguage: localLangCode(c.src),
+    targetLanguage: localLangCode(t),
+    monitor(m) {
+      m.addEventListener('downloadprogress', e => { status.textContent = `下載「${langName(t)}」語言包… ${Math.round(e.loaded * 100)}%`; });
+    },
+  }).then(tr => ({ t, tr }), err => ({ t, err })));
+  const run = localRun = { stop: false };
+  const stopped = new Promise(r => { run.onStop = r; });
+  $('#trLocalBtn').disabled = true;
+  $('#trLocalStop').hidden = false;
+  status.textContent = '準備翻譯模型…';
+  let n = 0;
+  const failed = [];
+  try {
+    // 下載語言包可能要等一陣子；按「停止」可以直接放棄等待
+    const made = await Promise.race([Promise.all(makers), stopped.then(() => [])]);
+    for (const { t, tr, err } of made) {
+      if (err) { console.warn('本機翻譯不支援', t, err); failed.push(langName(t)); continue; }
+      const todo = c.items.filter(({ x }) => !c.onlyMissing || !itemText(x, t).trim());
+      for (let i = 0; i < todo.length && !run.stop; i++) {
+        status.textContent = `翻譯成${langName(t)}… ${i + 1} / ${todo.length}`;
+        try { todo[i].x.text[t] = await tr.translate(todo[i].text); n++; } catch (e) { console.warn('本機翻譯失敗', e); }
+      }
+      if (tr.destroy) tr.destroy();
+      if (run.stop) break;
+    }
+  } finally {
+    localRun = null;
+    $('#trLocalBtn').disabled = false;
+    $('#trLocalStop').hidden = true;
+  }
+  if (n) { commit(); renderAll(); }
+  status.textContent = (run.stop ? `已停止，翻譯了 ${n} 筆` : `本機翻譯完成 ${n} 筆`) +
+    (failed.length ? `；這些語言目前不支援本機翻譯：${failed.join('、')}（可改用 AI 聊天訂閱）` : '');
+  if (n) toast(`本機翻譯完成 ${n} 筆`);
+});
+$('#trLocalStop').addEventListener('click', () => { if (localRun) { localRun.stop = true; localRun.onStop(); } });
 
 // =====================================================================
 // 樣式設定
@@ -3734,6 +3957,7 @@ function renderAll() {
   renderFxPanel();
   renderLangSelects();
   renderLangTable();
+  renderAiPanel();
   renderStyleForm();
   renderEditor();
   renderLists();
@@ -3880,5 +4104,5 @@ layoutStage();
 loadStoredFonts();
 
 // 測試用
-window.__editor = { get P() { return P; }, S, player, afterMediaChange, splitSegment, mergeWithPrev, moveSegment, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText };
+window.__editor = { get P() { return P; }, S, player, afterMediaChange, splitSegment, mergeWithPrev, moveSegment, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText, parseMasks, makeMasker, unmaskText, buildTranslationRequest, aiPrefs, seek };
 })();
