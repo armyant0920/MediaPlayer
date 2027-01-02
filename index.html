@@ -161,7 +161,8 @@
     padding: 2px 8px; border-radius: 6px; background: rgba(0,0,0,0.55); color: #fff; font-size: 14px;
   }
   .pane.done .slide::after { content: '播完了 · 按 ⏭ 或空白鍵從頭播放'; font-size: 12px; }
-  .pane-bar [data-act="cfg"] { display: none; }
+  .pane-bar [data-act="cfg"], .pane-bar [data-act="list"] { display: none; }
+  .pane.has-list .pane-bar [data-act="list"] { display: inline-block; }
   .pane.has-list .pane-bar [data-act="cfg"], .pane.is-image .pane-bar [data-act="cfg"] { display: inline-block; }
   .pane-bar [data-act="prev"].dim { opacity: 0.4; }
   /* 圖片左右兩側的上一張 / 下一張（滑鼠移過去才出現） */
@@ -203,6 +204,32 @@
   .cfg .cfg-btns { display: flex; gap: 6px; flex-wrap: wrap; }
   .cfg .cfg-btns button { font-size: 12.5px; padding: 3px 8px; }
   .pane:not(.has-list) .cfg .list-only { display: none; }
+  /* 幻燈片清單：點任一個就從那裡開始往下播 */
+  .pane .plist {
+    position: absolute; top: 6px; left: 6px; bottom: 6px; z-index: 19;
+    width: min(330px, calc(100% - 12px));
+    background: rgba(24, 27, 34, 0.97); border: 1px solid var(--border); border-radius: 8px;
+    display: flex; flex-direction: column; box-shadow: 0 6px 24px rgba(0,0,0,0.5); font-size: 13px;
+  }
+  .pane .plist[hidden] { display: none; }
+  .plist .pl-head { display: flex; align-items: center; gap: 6px; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  .plist .pl-head b { flex: 1; white-space: nowrap; }
+  .plist .pl-head button { padding: 1px 7px; }
+  .plist .pl-find {
+    margin: 6px 8px; padding: 4px 8px; font: inherit; color: inherit;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+  }
+  .plist ol { list-style: none; margin: 0; padding: 0 4px 6px; overflow-y: auto; flex: 1; min-height: 0; }
+  .plist li { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; }
+  .plist li:hover { background: var(--panel-2); }
+  .plist li.cur { border-color: var(--accent); background: var(--accent-soft); }
+  .plist li .th { flex: none; width: 54px; height: 36px; border-radius: 4px; background: #000 center / cover no-repeat; display: flex; align-items: center; justify-content: center; font-size: 16px; overflow: hidden; }
+  .plist li .th img { width: 100%; height: 100%; object-fit: cover; }
+  .plist li .n { flex: none; color: var(--muted); font-size: 12px; min-width: 2.2em; text-align: right; }
+  .plist li .tx { min-width: 0; display: flex; flex-direction: column; }
+  .plist li .tx span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .plist li .tx .dir { color: var(--muted); font-size: 11.5px; }
+  .plist .pl-hint { color: var(--muted); font-size: 12px; padding: 0 10px 8px; }
   #resumeBtn { font-size: 14px; padding: 7px 16px; max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #resumeBtn[hidden] { display: none; }
   .pane .msg {
@@ -457,6 +484,7 @@
         <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>影片：倒退 / 快轉 5 秒（加 <kbd>Shift</kbd> 為 30 秒）；圖片：上一張 / 下一張</td></tr>
         <tr><td><kbd>PageUp</kbd> <kbd>PageDown</kbd></td><td>上一個 / 下一個（播影片時也可以用）。一般窗格的上一個是這個窗格剛才播過的檔案</td></tr>
         <tr><td>⏮ ‹ ›</td><td>標題列的 ⏮ 回到上一個；滑鼠移到圖片左右兩側會出現 ‹ › 可以直接點</td></tr>
+        <tr><td>☰ / <kbd>L</kbd></td><td>幻燈片的檔案清單（有縮圖、可搜尋），點任一個就從那裡開始往下播</td></tr>
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>目前窗格減速 / 加速</td></tr>
         <tr><td><kbd>M</kbd></td><td>目前窗格靜音 / 開聲音</td></tr>
         <tr><td><kbd>N</kbd></td><td>目前窗格換下一個（幻燈片換下一張，一般窗格換播待播清單的下一個）</td></tr>
@@ -700,6 +728,7 @@
         <button data-act="next" title="下一個 (N)">⏭</button>
         <button data-act="speed" title="播放速度（點擊切換，[ ] 鍵調整）">1x</button>
         <button data-act="loop" title="循環播放">🔁</button>
+        <button data-act="list" title="檔案清單：點任一個就從那裡開始往下播 (L)">☰</button>
         <button data-act="cfg" title="幻燈片設定：秒數、轉場、順序">⚙</button>
         <button data-act="replace" title="換一個檔案">📂</button>
         <button data-act="max" title="在視窗內放大 / 還原 (Z)">⛶</button>
@@ -709,6 +738,12 @@
         <video controls playsinline preload="metadata"></video>
         <div class="slide"><img alt=""><img alt=""><div class="cap"></div><div class="prog"></div>
           <button class="nav prev" data-nav="-1" title="上一張 (←)">‹</button><button class="nav next" data-nav="1" title="下一張 (→)">›</button></div>
+        <div class="plist" hidden>
+          <div class="pl-head"><b></b><button type="button" data-act="locate" title="捲到正在播放的這一個">◎</button><button type="button" data-act="list" title="關閉 (L)">✕</button></div>
+          <input class="pl-find" type="search" placeholder="搜尋檔名或資料夾…">
+          <ol></ol>
+          <div class="pl-hint">依播放順序排列，點一下就從那裡開始往下播。</div>
+        </div>
         <form class="cfg" hidden>
           <div class="cfg-head"><b>幻燈片設定</b><button type="button" data-act="cfg">✕</button></div>
           <label>每張顯示 <span><input type="number" data-c="interval" min="0.5" max="3600" step="0.5"> 秒</span></label>
@@ -743,7 +778,7 @@
       cfg: cleanCfg(cfg || cfgDefaults),
       list: null,
       sl: { box: slide, imgs: [...slide.querySelectorAll('img')], front: 0, cap: slide.querySelector('.cap'), prog: slide.querySelector('.prog') },
-      clock: null, kb: null, imgToken: 0,
+      clock: null, kb: null, imgToken: 0, thumbObs: null, thumbUrls: [],
     };
     video.muted = muted;
     if (list) {
@@ -796,6 +831,7 @@
           updateBar(pane);
           break;
         case 'cfg': toggleCfg(pane); break;
+        case 'list': toggleList(pane); break;
         case 'replace': pickReplacement(pane); break;
         case 'max': toggleMax(pane); break;
         case 'close': removePane(pane); break;
@@ -805,6 +841,20 @@
     // 幻燈片設定面板
     const form = el.querySelector('.cfg');
     form.addEventListener('submit', e => e.preventDefault());
+    const plist = el.querySelector('.plist');
+    plist.addEventListener('click', e => {
+      const btn = e.target.closest('button');
+      if (btn) {
+        if (btn.dataset.act === 'list') toggleList(pane, false);
+        else if (btn.dataset.act === 'locate') locateCurrent(pane);
+        return;
+      }
+      const li = e.target.closest('li[data-pos]');
+      if (!li) return;
+      jumpTo(pane, +li.dataset.pos);
+      toggleList(pane, false);          // 關掉清單，直接看播放
+    });
+    plist.querySelector('.pl-find').addEventListener('input', () => renderList(pane));
     form.addEventListener('click', e => {
       const btn = e.target.closest('button');
       if (!btn) return;
@@ -1042,6 +1092,7 @@
     sortList(pane);
     updateName(pane);
     renderCfg(pane);
+    renderList(pane);
     toast(added ? `已加入 ${added} 個檔案（幻燈片共 ${L.items.length} 個）` : '這些檔案已經在幻燈片裡了');
     if (added && pane.done) { pane.done = false; pane.el.classList.remove('done'); step(pane, 1); }
     saveLastShow(pane);
@@ -1120,7 +1171,7 @@
     Object.assign(cfg, cleanCfg(cfg));
     Object.assign(cfgDefaults, cfg);
     store.set('slideCfg', cfgDefaults);
-    if (key === 'order' && pane.list) { sortList(pane); updateName(pane); }
+    if (key === 'order' && pane.list) { sortList(pane); updateName(pane); renderList(pane); }
     if (key === 'interval' && pane.kind === 'image' && pane.clock) startClock(pane);   // 新秒數從現在開始算
     applyCfgLook(pane);
     renderCfg(pane);
@@ -1133,10 +1184,100 @@
     pane.el.classList.toggle('show-cap', pane.cfg.caption);
   }
 
+  // ---------- 幻燈片清單 ----------
+  function toggleList(pane, show) {
+    if (!pane.list) return;
+    const box = pane.el.querySelector('.plist');
+    box.hidden = show === undefined ? !box.hidden : !show;
+    if (box.hidden) { clearThumbs(pane); updateBar(pane); return; }
+    toggleCfg(pane, false);
+    box.querySelector('.pl-find').value = '';
+    renderList(pane);
+    locateCurrent(pane);
+    updateBar(pane);
+  }
+
+  function renderList(pane) {
+    const box = pane.el.querySelector('.plist');
+    if (box.hidden) return;
+    const L = pane.list;
+    const q = box.querySelector('.pl-find').value.trim().toLowerCase();
+    box.querySelector('.pl-head b').textContent = `清單（${L.items.length}）`;
+    clearThumbs(pane);
+    const ol = box.querySelector('ol');
+    ol.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    L.order.forEach((idx, pos) => {
+      const it = L.items[idx];
+      if (q && !it.path.toLowerCase().includes(q)) return;
+      const li = document.createElement('li');
+      li.dataset.pos = pos;
+      li.className = pos === L.pos ? 'cur' : '';
+      const slash = it.path.lastIndexOf('/');
+      li.innerHTML = `<span class="n">${pos + 1}</span><span class="th">${isImageFile(it.file) ? '' : '🎬'}</span><span class="tx"><span class="nm"></span><span class="dir"></span></span>`;
+      li.querySelector('.nm').textContent = it.file.name;
+      li.querySelector('.dir').textContent = slash > 0 ? it.path.slice(0, slash) : '';
+      li.title = it.path;
+      frag.appendChild(li);
+    });
+    ol.appendChild(frag);
+    // 縮圖：捲到看得見才載入，關掉清單就釋放
+    pane.thumbObs = new IntersectionObserver(entries => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        pane.thumbObs.unobserve(en.target);
+        const it = L.items[L.order[+en.target.dataset.pos]];
+        if (!it || !isImageFile(it.file)) continue;
+        const url = URL.createObjectURL(it.file);
+        pane.thumbUrls.push(url);
+        const img = document.createElement('img');
+        img.decoding = 'async';
+        img.alt = '';
+        img.onerror = () => { img.remove(); };
+        img.src = url;
+        en.target.querySelector('.th').appendChild(img);
+      }
+    }, { root: ol, rootMargin: '150px' });
+    for (const li of ol.children) pane.thumbObs.observe(li);
+  }
+
+  function clearThumbs(pane) {
+    if (pane.thumbObs) { pane.thumbObs.disconnect(); pane.thumbObs = null; }
+    for (const u of pane.thumbUrls) URL.revokeObjectURL(u);
+    pane.thumbUrls = [];
+  }
+
+  function markCurrentInList(pane) {
+    const box = pane.el.querySelector('.plist');
+    if (box.hidden) return;
+    for (const li of box.querySelectorAll('li.cur')) li.classList.remove('cur');
+    const li = box.querySelector(`li[data-pos="${pane.list.pos}"]`);
+    if (li) li.classList.add('cur');
+  }
+
+  function locateCurrent(pane) {
+    const li = pane.el.querySelector(`.plist li[data-pos="${pane.list.pos}"]`);
+    if (li) li.scrollIntoView({ block: 'center' });
+  }
+
+  /** 從清單中的第 pos 個開始往下播 */
+  function jumpTo(pane, pos) {
+    const L = pane.list;
+    if (!L || pos < 0 || pos >= L.order.length) return;
+    pane.done = false;
+    pane.el.classList.remove('done');
+    L.pos = pos;
+    pane.dir = 1;
+    const it = L.items[L.order[pos]];
+    if (pane.kind === 'image') { pane.playing = true; pane.el.classList.remove('paused'); }
+    showFile(pane, it.file, it.path);
+    if (pane.kind === 'video') pane.video.play().catch(() => {});
+  }
+
   function toggleCfg(pane, show) {
     const form = pane.el.querySelector('.cfg');
     form.hidden = show === undefined ? !form.hidden : !show;
-    if (!form.hidden) renderCfg(pane);
+    if (!form.hidden) { renderCfg(pane); if (pane.list) toggleList(pane, false); }
     updateBar(pane);
   }
 
@@ -1165,6 +1306,7 @@
     nameEl.textContent = L ? `${L.pos + 1}/${L.items.length}　${pane.name}${pane.done ? '（播完了）' : ''}` : pane.name;
     nameEl.title = pane.path;
     pane.sl.cap.textContent = pane.path;
+    if (L) markCurrentInList(pane);
   }
 
   // ---------- 播放狀態 ----------
@@ -1202,6 +1344,7 @@
     const i = panes.indexOf(pane);
     if (i < 0) return;
     clearSlide(pane);
+    clearThumbs(pane);
     const url = pane.url;
     pane.url = '';
     pane.video.pause();
@@ -1261,6 +1404,7 @@
     pane.el.querySelector('.nav.prev').disabled = !hasPrev;
     pane.el.querySelector('.nav.next').disabled = !pane.list && !queue.length;
     pane.el.querySelector('.pane-bar [data-act="cfg"]').classList.toggle('on', !pane.el.querySelector('.cfg').hidden);
+    pane.el.querySelector('.pane-bar [data-act="list"]').classList.toggle('on', !pane.el.querySelector('.plist').hidden);
     pane.el.querySelector('[data-act="replace"]').title = pane.list ? '加入檔案到這個幻燈片' : '換一個檔案';
   }
 
@@ -1572,6 +1716,7 @@
     if (e.key === 'q' || e.key === 'Q') { toggleQueue(); return; }
     if (e.key === 'Escape') {
       if (help.classList.contains('show')) help.classList.remove('show');
+      else if (focused && !focused.el.querySelector('.plist').hidden) toggleList(focused, false);
       else if (focused && !focused.el.querySelector('.cfg').hidden) toggleCfg(focused, false);
       else if (maximized) toggleMax(maximized);
       return;
@@ -1619,6 +1764,7 @@
       case 'm': case 'M': toggleMute(p); break;
       case 'n': case 'N': step(p, 1); break;
       case 'z': case 'Z': toggleMax(p); break;
+      case 'l': case 'L': if (p.list) toggleList(p); break;
       case 'f': case 'F': toggleFullscreen(p); break;
       case 'Delete': removePane(p); break;
     }
