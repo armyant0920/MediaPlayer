@@ -71,14 +71,16 @@ function newProject() {
     app: 'mlsub-editor',
     version: 1,
     nextId: 1,
-    media: [],                 // 影片素材：{ id, name, size, duration, w, h, volume, look, bright, contrast, sat }
+    media: [],                 // 素材：{ id, kind: 'video'|'image', name, size, duration, w, h, volume, look, bright, contrast, sat }
     // 段落依序播放；每段放一支影片＝單一畫面，放多支＝多窗格同畫面
-    // { id, layout, fit, items: [{ id, mid, in: 從影片第幾秒開始, len: 長度（null＝到影片結尾）, offset: 在段落中延後幾秒出現 }] }
+    // { id, layout, fit, items: [{ id, mid, in: 從影片第幾秒開始, len: 長度（null＝到影片結尾；圖片一定有值）, offset: 在段落中延後幾秒出現,
+    //                              motion: 圖片動態效果, fit: 圖片單獨成段時的畫面填法 }] }
     segments: [],
     audio: [],                 // 音樂 / 音效：{ id, src: 'file'|'gen', gen, name, size, srcDur, start, end, in, volume, fadeIn, fadeOut, loop }
     mix: { orig: 100 },        // 影片原音的整體音量
     fx: { fadeIn: 0, fadeOut: 0, trans: 'none', transDur: 0.6 },
     grid: { layout: 'grid', fit: 'cover', gap: 0.5, bg: '#000000' },   // layout / fit 是新多窗格段落的預設值
+    slide: { dur: 5, motion: 'auto', fit: 'blur' },                    // 新加入圖片的預設：顯示秒數、動態效果、畫面填法
     canvas: { preset: 'auto' },
     languages: [{ code: 'zh-TW', name: '繁體中文' }],
     display: { primary: 'zh-TW', secondary: '' },
@@ -355,7 +357,9 @@ function normalizeProject() {
   delete P.source;
   P.grid = Object.assign({}, d.grid, P.grid);
   P.canvas = Object.assign({}, d.canvas, P.canvas);
+  P.slide = Object.assign({}, d.slide, P.slide);
   for (const m of P.media) {
+    m.kind ??= 'video';
     m.volume ??= 100;
     m.look ??= 'none'; m.bright ??= 100; m.contrast ??= 100; m.sat ??= 100;
   }
@@ -390,7 +394,10 @@ function normalizeProject() {
   for (const g of P.segments) {
     g.layout ??= P.grid.layout; g.fit ??= P.grid.fit;
     g.items = (g.items || []).filter(it => P.media.some(m => m.id === it.mid));
-    for (const it of g.items) { it.in = Math.max(0, it.in || 0); it.len ??= null; it.offset = Math.max(0, it.offset || 0); }
+    for (const it of g.items) {
+      it.in = Math.max(0, it.in || 0); it.len ??= null; it.offset = Math.max(0, it.offset || 0);
+      if (isImageMedia(P.media.find(m => m.id === it.mid))) { it.in = 0; it.len ??= P.slide.dur; it.motion ??= P.slide.motion; it.fit ??= P.slide.fit; }
+    }
   }
   P.segments = P.segments.filter(g => g.items.length);
   sortItems();
@@ -494,12 +501,64 @@ function fxAt(t, cuts = mergedCuts()) {
     if (fx.fadeOut > 0) master = Math.min(master, (total - o) / fx.fadeOut);
     master = clamp(master, 0, 1);
   }
-  if (fx.trans !== 'none' && S.segs.length > 1) {
+  if ((fx.trans === 'black' || fx.trans === 'white') && S.segs.length > 1) {
     const half = Math.max(0.05, fx.transDur / 2);
     for (let i = 1; i < S.segs.length; i++) trans = Math.min(trans, Math.abs(t - S.segs[i].start) / half);
     trans = clamp(trans, 0, 1);
   }
   return { master, trans, media: fx.trans === 'black' ? trans : 1 };
+}
+
+/** 交叉淡化：段落開頭的這段時間，上一段的最後一個畫面留在下面，這一段慢慢浮現。回傳 { i: 段落索引, p: 0~1 } */
+function crossAt(t) {
+  if (P.fx.trans !== 'cross' || S.segs.length < 2) return null;
+  for (let i = 1; i < S.segs.length; i++) {
+    const sg = S.segs[i];
+    const d = Math.min(Math.max(0.1, P.fx.transDur), sg.dur);
+    if (t >= sg.start && t < sg.start + d) return { i, p: (t - sg.start) / d };
+  }
+  return null;
+}
+
+/** 圖片的動態效果（慢慢放大、平移）：p = 這張圖播放的進度 0~1。s 縮放倍數，dx / dy 位移（窗格寬高的比例） */
+function motionAt(it, p) {
+  let mo = it.motion || 'none';
+  if (mo === 'auto') {
+    let h = 0;
+    for (const c of String(it.id)) h = (h * 31 + c.charCodeAt(0)) | 0;
+    mo = ['in', 'left', 'out', 'right', 'in', 'up'][Math.abs(h) % 6];
+  }
+  const e = clamp(p, 0, 1), Z = 0.15, A = 0.06;
+  switch (mo) {
+    case 'in': return { s: 1 + Z * e, dx: 0, dy: 0 };
+    case 'out': return { s: 1 + Z * (1 - e), dx: 0, dy: 0 };
+    case 'left': return { s: 1 + Z, dx: A * (1 - 2 * e), dy: 0 };
+    case 'right': return { s: 1 + Z, dx: -A * (1 - 2 * e), dy: 0 };
+    case 'up': return { s: 1 + Z, dx: 0, dy: A * (1 - 2 * e) };
+    case 'down': return { s: 1 + Z, dx: 0, dy: -A * (1 - 2 * e) };
+    default: return { s: 1, dx: 0, dy: 0 };
+  }
+}
+const blurRadius = (w, h) => Math.max(2, Math.round(Math.min(w, h) * 0.04));
+
+/** 把圖片畫進窗格 (x, y, w, h)：fit = contain / cover / blur（完整顯示＋模糊背景），mo = motionAt() */
+function drawImageLayer(ctx, src, x, y, w, h, fit, mo, filter) {
+  const sw = src.width || src.naturalWidth || w, sh = src.height || src.naturalHeight || h;
+  const look = filter && filter !== 'none' ? filter + ' ' : '';
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+  if (fit === 'blur') {
+    const k = Math.max(w / sw, h / sh) * 1.12;
+    ctx.filter = `${look}blur(${blurRadius(w, h)}px) brightness(0.55)`;
+    ctx.drawImage(src, x + (w - sw * k) / 2, y + (h - sh * k) / 2, sw * k, sh * k);
+  }
+  const k = (fit === 'cover' ? Math.max(w / sw, h / sh) : Math.min(w / sw, h / sh)) * mo.s;
+  const dw = sw * k, dh = sh * k;
+  ctx.filter = look ? filter : 'none';
+  ctx.drawImage(src, x + w / 2 + mo.dx * w - dw / 2, y + h / 2 + mo.dy * h - dh / 2, dw, dh);
+  ctx.restore();
 }
 
 function drawFx(ctx, W, H, t) {
@@ -700,10 +759,21 @@ const CANVAS_PRESETS = [
   ['1080x1920', '1080×1920 直式 9:16（Shorts / Reels）'], ['1080x1080', '1080×1080 方形 1:1'],
 ];
 const VIDEO_FILE_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)$/i;
+const IMAGE_FILE_RE = /\.(jpe?g|jfif|png|gif|webp|avif|bmp|svg|heic|heif)$/i;
 const isVideoFile = f => f.type.startsWith('video/') || VIDEO_FILE_RE.test(f.name);
+const isImageFile = f => f.type.startsWith('image/') || IMAGE_FILE_RE.test(f.name);
+const isVisualFile = f => isVideoFile(f) || isImageFile(f);
+const isImageMedia = m => !!m && m.kind === 'image';
+const mediaUsable = m => isImageMedia(m) || m.duration > 0;
+const IMG_MOTIONS = [
+  ['auto', '自動（每張不同）'], ['none', '不動'], ['in', '慢慢放大'], ['out', '慢慢縮小'],
+  ['left', '往左移動'], ['right', '往右移動'], ['up', '往上移動'], ['down', '往下移動'],
+];
+const IMG_FITS = [['blur', '完整顯示＋模糊背景'], ['contain', '完整顯示（黑邊）'], ['cover', '填滿（會裁切）']];
+const fileCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });   // IMG_2 排在 IMG_10 前面
 
-/** 至少有一支影片已開啟可以播放 */
-const ready = () => P.media.some(m => S.files.has(m.id) && m.duration > 0);
+/** 至少有一個素材已開啟可以播放 */
+const ready = () => P.media.some(m => S.files.has(m.id) && mediaUsable(m));
 const missingMedia = () => P.media.filter(m => !S.files.has(m.id));
 
 function outputSize() {
@@ -714,6 +784,7 @@ function outputSize() {
   }
   if (P.segments.some(g => g.items.length > 1)) return { W: 1920, H: 1080 };
   const first = P.segments[0] && P.media.find(m => m.id === P.segments[0].items[0].mid);
+  if (isImageMedia(first)) return { W: 1920, H: 1080 };          // 照片通常很大，從圖片開始時預設輸出 1080p
   const m = first && first.w && first.h ? first : P.media.find(x => x.w && x.h);
   return m ? { W: m.w, H: m.h } : { W: 1920, H: 1080 };
 }
@@ -772,8 +843,9 @@ function gridRects(n, layout, W, H, gapPct) {
   return rects;
 }
 
-/** 段落中一支影片實際播放的長度 */
+/** 段落中一支影片實際播放的長度（圖片＝設定的秒數） */
 function itemLen(it, m) {
+  if (isImageMedia(m)) return Math.max(MIN_LEN, it.len ?? P.slide.dur);
   const full = Math.max(0, (m.duration || 0) - (it.in || 0));
   return it.len == null ? full : clamp(it.len, 0, full);
 }
@@ -785,7 +857,7 @@ function computeLayers() {
   const layers = [], segs = [];
   let t = 0;
   for (const g of P.segments) {
-    const items = g.items.map(it => ({ it, m: P.media.find(m => m.id === it.mid) })).filter(x => x.m && x.m.duration > 0);
+    const items = g.items.map(it => ({ it, m: P.media.find(m => m.id === it.mid) })).filter(x => x.m && mediaUsable(x.m));
     const n = items.length;
     const dur = items.reduce((a, x) => Math.max(a, (x.it.offset || 0) + itemLen(x.it, x.m)), 0);
     if (!n || dur <= 0) continue;
@@ -793,7 +865,8 @@ function computeLayers() {
     items.forEach((x, i) => layers.push({
       key: x.it.id, it: x.it, m: x.m, seg: g, segIdx: segs.length, lane: i,
       start: t + (x.it.offset || 0), dur: itemLen(x.it, x.m), in: x.it.in || 0,
-      rect: rects[i], fit: n > 1 ? g.fit : 'contain', hold: n > 1, segStart: t, segEnd: t + dur,
+      rect: rects[i], fit: n > 1 ? g.fit : isImageMedia(x.m) ? (x.it.fit || P.slide.fit) : 'contain',
+      hold: n > 1, segStart: t, segEnd: t + dur,
     }));
     segs.push({ id: g.id, g, start: t, end: t + dur, dur, n });
     t += dur;
@@ -890,7 +963,13 @@ function layoutStage() {
   requestRender();
 }
 
-/** 每個窗格一個 <video>，放到對應的位置 */
+function dropLayerEl(e) {
+  if (e.image) { e.fg.removeAttribute('src'); e.bg.removeAttribute('src'); }
+  else { e.el.pause(); e.el.removeAttribute('src'); e.el.load(); }
+  e.el.remove();
+}
+
+/** 每個窗格一個 <video>（圖片是 <img>），放到對應的位置 */
 function syncMediaElements() {
   const order = [], want = new Set();
   for (const L of S.layers) {
@@ -898,31 +977,44 @@ function syncMediaElements() {
     if (!rt) continue;
     let e = S.layerEls.get(L.key);
     if (!e || e.url !== rt.url) {
-      if (e) { e.el.pause(); e.el.remove(); }
-      const el = document.createElement('video');
-      el.className = 'layer';
-      el.preload = 'auto';
-      el.playsInline = true;
-      el.muted = true;
-      el.src = rt.url;
-      e = { el, url: rt.url };
+      if (e) dropLayerEl(e);
+      if (rt.isImage) {
+        // 圖片：外框負責裁切（放大 / 平移時不會蓋到別的窗格），背景一張模糊的，前景一張；src 等接近播放頭才載入
+        const el = document.createElement('div');
+        el.className = 'layer imglayer';
+        el.innerHTML = '<img class="bg" alt="" decoding="async"><img class="fg" alt="" decoding="async">';
+        e = { el, url: rt.url, bg: el.querySelector('.bg'), fg: el.querySelector('.fg'), image: true };
+      } else {
+        const el = document.createElement('video');
+        el.className = 'layer';
+        el.preload = 'auto';
+        el.playsInline = true;
+        el.muted = true;
+        el.src = rt.url;
+        e = { el, url: rt.url };
+      }
       S.layerEls.set(L.key, e);
-      layersEl.appendChild(el);
+      layersEl.appendChild(e.el);
     }
     want.add(L.key);
     const r = L.rect;
     Object.assign(e.el.style, {
-      left: r.x * 100 + '%', top: r.y * 100 + '%', width: r.w * 100 + '%', height: r.h * 100 + '%',
-      objectFit: L.fit, display: '', filter: lookFilter(L.m),
+      left: r.x * 100 + '%', top: r.y * 100 + '%', width: r.w * 100 + '%', height: r.h * 100 + '%', display: '',
     });
+    if (e.image) {
+      const look = lookFilter(L.m);
+      e.fg.style.objectFit = L.fit === 'cover' ? 'cover' : 'contain';
+      e.fg.style.filter = look;
+      e.el.classList.toggle('blur', L.fit === 'blur');
+      e.look = look === 'none' ? '' : look + ' ';
+    } else {
+      Object.assign(e.el.style, { objectFit: L.fit, filter: lookFilter(L.m) });
+    }
     order.push(e.el);
   }
   for (const [k, e] of S.layerEls) {
     if (want.has(k)) continue;
-    e.el.pause();
-    e.el.removeAttribute('src');
-    e.el.load();
-    e.el.remove();
+    dropLayerEl(e);
     S.layerEls.delete(k);
   }
   // 依圖層順序排列（子母畫面時後面的影片在上層）；順序沒變就不要動，移動元素會讓影片暫停
@@ -938,7 +1030,9 @@ function syncLayers(force) {
   const f = fxAt(T);
   if (AE.master) AE.master.gain.setTargetAtTime(f.master, AE.ctx.currentTime, 0.015);
   const cur = segAt(T);
-  layersEl.style.background = cur && cur.n > 1 ? P.grid.bg : '#000';
+  const curIdx = cur ? S.segs.indexOf(cur) : -1;
+  const cross = crossAt(T);
+  layersEl.style.background = cur && cur.n > 1 && !cross ? P.grid.bg : '#000';
   for (const L of S.layers) {
     const e = S.layerEls.get(L.key);
     if (!e) continue;
@@ -946,8 +1040,24 @@ function syncLayers(force) {
     const local = T - L.start;
     const inSeg = cur && cur.id === L.seg.id;
     const active = inSeg && local >= 0 && local < L.dur - 0.03;
-    const visible = inSeg && local >= 0 && (local < L.dur || L.hold || T >= S.duration - 0.05);
+    // 交叉淡化時，上一段停在最後畫面的窗格留在下面
+    const under = cross && L.segIdx === cross.i - 1 && (L.hold || L.start + L.dur >= L.segEnd - 0.05);
+    const visible = under || (inSeg && local >= 0 && (local < L.dur || L.hold || T >= S.duration - 0.05));
     el.style.visibility = visible ? 'visible' : 'hidden';
+    el.style.opacity = cross && inSeg ? cross.p : '';
+    if (e.image) {
+      // 只有播放頭附近的段落載入圖片
+      const near = curIdx >= 0 && Math.abs(L.segIdx - curIdx) <= 1;
+      if (near && !e.fg.getAttribute('src')) { e.fg.src = e.url; if (L.fit === 'blur') e.bg.src = e.url; }
+      else if (!near && e.fg.getAttribute('src')) { e.fg.removeAttribute('src'); e.bg.removeAttribute('src'); }
+      if (near && L.fit === 'blur' && !e.bg.getAttribute('src')) e.bg.src = e.url;
+      if (visible) {
+        const mo = motionAt(L.it, L.dur > 0 ? local / L.dur : 0);
+        e.fg.style.transform = `translate(${mo.dx * 100}%, ${mo.dy * 100}%) scale(${mo.s})`;
+        if (L.fit === 'blur') e.bg.style.filter = `${e.look}blur(${blurRadius(L.rect.w * stageRect.w, L.rect.h * stageRect.h)}px) brightness(0.55)`;
+      }
+      continue;
+    }
     const vol = (L.m.volume ?? 100) / 100 * P.mix.orig / 100 * f.master * f.media;
     el.muted = vol <= 0;
     el.volume = clamp(vol, 0, 1);
@@ -1225,7 +1335,20 @@ function audition(buf, key) {
 // =====================================================================
 // 開啟影片 / 專案
 // =====================================================================
+/** 開啟圖片：只讀尺寸。預覽用 <img> 直接顯示，輸出時才依畫面大小解碼，幾百張照片也不會吃光記憶體 */
+async function loadImageFile(m, file) {
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.src = url;
+  try { await img.decode(); } catch { URL.revokeObjectURL(url); throw new Error('unsupported'); }
+  const old = S.files.get(m.id);
+  if (old) URL.revokeObjectURL(old.url);
+  Object.assign(m, { kind: 'image', name: file.name, size: file.size, duration: 0, w: img.naturalWidth || 1920, h: img.naturalHeight || 1080 });
+  S.files.set(m.id, { file, url, duration: 0, isImage: true, peaks: null, peaksMax: 0.01, peaksState: 'none' });
+}
+
 function loadMediaFile(m, file) {
+  if (isImageFile(file)) return loadImageFile(m, file);
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const el = document.createElement('video');   // 只用來讀取長度與尺寸；畫面上的窗格另外建立
@@ -1248,9 +1371,10 @@ function loadMediaFile(m, file) {
   });
 }
 
-/** 加入影片（也用來重新連結專案中尚未開啟的影片） */
+/** 加入影片或圖片（也用來重新連結專案中尚未開啟的檔案） */
 async function addMediaFiles(fileList, relinkId = null) {
-  const files = Array.from(fileList).filter(isVideoFile);
+  const files = Array.from(fileList).filter(isVisualFile);
+  if (files.length > 1) files.sort((a, b) => fileCollator.compare(a.name, b.name));
   if (!files.length) return;
   commit();
   const wasEmpty = !P.media.length && !P.subtitles.length && !P.comments.length;
@@ -1263,11 +1387,13 @@ async function addMediaFiles(fileList, relinkId = null) {
     if (!m) m = P.media.find(x => !S.files.has(x.id) && x.name === f.name && x.size === f.size)
       || P.media.find(x => !S.files.has(x.id) && x.name === f.name);
     const isNew = !m;
-    if (isNew) m = { id: newId('m'), name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, look: 'none', bright: 100, contrast: 100, sat: 100 };
+    if (isNew) m = { id: newId('m'), kind: isImageFile(f) ? 'image' : 'video', name: f.name, size: f.size, duration: 0, w: 0, h: 0, volume: 100, look: 'none', bright: 100, contrast: 100, sat: 100 };
     try {
       await loadMediaFile(m, f);
     } catch {
-      toast(`無法開啟「${f.name}」：瀏覽器不支援這個影片格式，建議轉成 MP4 (H.264/AAC)。`, true);
+      toast(isImageFile(f)
+        ? `無法開啟「${f.name}」：${/\.(heic|heif)$/i.test(f.name) ? 'iPhone 的 HEIC 照片瀏覽器無法顯示，請先轉成 JPG。' : '瀏覽器不支援這個圖片格式。'}`
+        : `無法開啟「${f.name}」：瀏覽器不支援這個影片格式，建議轉成 MP4 (H.264/AAC)。`, true);
       continue;
     }
     if (isNew) {
@@ -1289,17 +1415,22 @@ async function addMediaFiles(fileList, relinkId = null) {
   renderAll();
   queuePeaks();
   const miss = missingMedia();
-  if (miss.length) toast(`還有 ${miss.length} 支影片尚未開啟：${miss.map(m => m.name).join('、')}`, true);
+  if (miss.length) toast(`還有 ${miss.length} 個檔案尚未開啟：${miss.map(m => m.name).join('、')}`, true);
   else if (added && P.segments.length > 1) {
-    toast(`已加入 ${added} 支影片，各自成為新的段落接在最後面。要同畫面多窗格，按段落的「⤒ 與上一段合併」`);
+    const imgs = files.filter(isImageFile).length;
+    toast(imgs ? `已加入 ${added} 個檔案（圖片每張 ${P.slide.dur} 秒），各自成為新的段落。秒數、動態效果可在「圖片」設定一次調整`
+      : `已加入 ${added} 支影片，各自成為新的段落接在最後面。要同畫面多窗格，按段落的「⤒ 與上一段合併」`);
   }
 }
 
+function newItem(mid) {
+  const it = { id: newId('i'), mid, in: 0, len: null, offset: 0 };
+  if (isImageMedia(P.media.find(m => m.id === mid))) Object.assign(it, { len: P.slide.dur, motion: P.slide.motion, fit: P.slide.fit });
+  return it;
+}
+
 function newSegment(mids) {
-  return {
-    id: newId('g'), layout: P.grid.layout, fit: P.grid.fit,
-    items: mids.map(mid => ({ id: newId('i'), mid, in: 0, len: null, offset: 0 })),
-  };
+  return { id: newId('g'), layout: P.grid.layout, fit: P.grid.fit, items: mids.map(newItem) };
 }
 
 function maybeRestoreAutosave(file) {
@@ -1322,7 +1453,7 @@ function updateEmptyStage() {
   const big = $('#stageEmpty .big');
   const miss = missingMedia();
   if (P.media.length && miss.length === P.media.length) big.textContent = `請開啟影片：${miss.map(m => m.name).join('、')}`;
-  else big.textContent = '加入影片開始編輯';
+  else big.textContent = '加入影片或圖片開始編輯';
   $('#stageEmpty').hidden = ready();
 }
 
@@ -1415,19 +1546,29 @@ function renderMediaPanel() {
   $('#mediaList').innerHTML = P.media.length ? P.media.map(m => {
     const missing = !S.files.has(m.id);
     const uses = P.segments.filter(g => g.items.some(it => it.mid === m.id)).length;
+    const img = isImageMedia(m);
     return `<div class="media-card${missing ? ' missing' : ''}" data-id="${m.id}">
       <div class="mc-head">
-        <span class="mc-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span>
-        <span class="muted mono">${fmtTime(m.duration, false)}</span>
-        <button data-m="newSeg" title="用這支影片在最後面新增一個段落">＋ 新段落</button>
-        <button data-m="del" class="danger" title="從專案移除（所有段落中的這支影片都會移除）">✕</button>
+        <span class="mc-name" title="${escapeHtml(m.name)}">${img ? '🖼 ' : ''}${escapeHtml(m.name)}</span>
+        <span class="muted mono">${img ? `${m.w}×${m.h}` : fmtTime(m.duration, false)}</span>
+        <button data-m="newSeg" title="用這個檔案在最後面新增一個段落">＋ 新段落</button>
+        <button data-m="del" class="danger" title="從專案移除（所有段落中的這個檔案都會移除）">✕</button>
       </div>
       ${missing ? `<div class="mc-warn">⚠ 尚未開啟這個檔案 <button data-m="relink">開啟檔案</button></div>` : ''}
-      <div class="mc-row"><span class="muted">音量</span>
+      ${img ? `<div class="mc-row"><span class="muted small">圖片・用在 ${uses} 段</span></div>` : `<div class="mc-row"><span class="muted">音量</span>
         <div class="range"><input type="range" data-m="volume" min="0" max="200" step="5" value="${m.volume ?? 100}"><output>${m.volume ?? 100}%</output></div>
-        <span class="muted small">用在 ${uses} 段</span></div>
+        <span class="muted small">用在 ${uses} 段</span></div>`}
     </div>`;
-  }).join('') : '<p class="hint">還沒有影片。按「＋ 加入影片」，可以一次選多支。</p>';
+  }).join('') : '<p class="hint">還沒有素材。按「＋ 加入影片 / 圖片」，可以一次選多個。</p>';
+
+  // 圖片共用設定
+  const hasImg = P.media.some(isImageMedia);
+  $('#imgSettings').hidden = !hasImg;
+  if (hasImg) {
+    if (document.activeElement !== $('#imgDur')) $('#imgDur').value = P.slide.dur;
+    $('#imgMotion').innerHTML = IMG_MOTIONS.map(([v, l]) => `<option value="${v}"${P.slide.motion === v ? ' selected' : ''}>${l}</option>`).join('');
+    $('#imgFit').innerHTML = IMG_FITS.map(([v, l]) => `<option value="${v}"${P.slide.fit === v ? ' selected' : ''}>${l}</option>`).join('');
+  }
 
   // 段落
   const mediaOpts = P.media.map(m => `<option value="${m.id}">${escapeHtml(m.name)}</option>`).join('');
@@ -1438,15 +1579,20 @@ function renderMediaPanel() {
     const items = g.items.map(it => {
       const m = mediaById(it.mid);
       const len = m ? itemLen(it, m) : 0;
+      const img = isImageMedia(m);
+      const times = img
+        ? `<label>顯示<input data-s="len" class="mono" size="5" value="${+len.toFixed(2)}"> 秒</label>
+          ${n > 1 ? `<label>延後出現<input data-s="offset" class="mono" value="${fmtTime(it.offset)}"></label>` : ''}
+          <label>動態<select data-s="motion">${IMG_MOTIONS.map(([v, l]) => `<option value="${v}"${(it.motion || 'none') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+          ${n === 1 ? `<label>畫面<select data-s="ifit">${IMG_FITS.map(([v, l]) => `<option value="${v}"${(it.fit || P.slide.fit) === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}`
+        : `<label>從影片第<input data-s="in" class="mono" value="${fmtTime(it.in)}"></label>
+          <label>長度<input data-s="len" class="mono" value="${it.len == null ? '到結尾' : fmtTime(len)}" title="輸入時間，或清空 = 播到影片結尾"></label>
+          ${n > 1 ? `<label>延後出現<input data-s="offset" class="mono" value="${fmtTime(it.offset)}"></label>` : ''}`;
       return `<div class="seg-item" data-item="${it.id}">
-        <div class="mc-row"><span class="mc-name" title="${escapeHtml(m ? m.name : '')}">${S.files.has(it.mid) ? '' : '⚠ '}${escapeHtml(m ? m.name : '?')}</span>
+        <div class="mc-row"><span class="mc-name" title="${escapeHtml(m ? m.name : '')}">${S.files.has(it.mid) ? '' : '⚠ '}${img ? '🖼 ' : ''}${escapeHtml(m ? m.name : '?')}</span>
           <span class="muted mono">${fmtTime(len, false)}</span>
           ${n > 1 ? '<button data-s="rmItem" title="從這個段落移除">✕</button>' : ''}</div>
-        <div class="seg-times">
-          <label>從影片第<input data-s="in" class="mono" value="${fmtTime(it.in)}"></label>
-          <label>長度<input data-s="len" class="mono" value="${it.len == null ? '到結尾' : fmtTime(len)}" title="輸入時間，或清空 = 播到影片結尾"></label>
-          ${n > 1 ? `<label>延後出現<input data-s="offset" class="mono" value="${fmtTime(it.offset)}"></label>` : ''}
-        </div>
+        <div class="seg-times">${times}</div>
       </div>`;
     }).join('');
     return `<div class="seg-card${sel ? ' sel' : ''}" data-seg="${g.id}">
@@ -1464,7 +1610,7 @@ function renderMediaPanel() {
         <select data-s="layout">${GRID_LAYOUTS.map(([v, l]) => `<option value="${v}"${g.layout === v ? ' selected' : ''}>${l}</option>`).join('')}</select>
         <select data-s="fit" title="畫面填法"><option value="cover"${g.fit === 'cover' ? ' selected' : ''}>填滿（裁切）</option><option value="contain"${g.fit === 'contain' ? ' selected' : ''}>完整顯示</option></select></div>` : ''}
       ${items}
-      <div class="mc-row"><select data-s="addItem" class="seg-add"><option value="">＋ 再放一支影片到這個段落（變成多窗格）…</option>${mediaOpts}</select></div>
+      <div class="mc-row"><select data-s="addItem" class="seg-add"><option value="">＋ 再放一個影片或圖片到這個段落（變成多窗格）…</option>${mediaOpts}</select></div>
     </div>`;
   }).join('');
 }
@@ -1629,7 +1775,7 @@ $('#segList').addEventListener('change', e => {
   if (k === 'addItem') {
     if (!el.value) return;
     commit();
-    g.items.push({ id: newId('i'), mid: el.value, in: 0, len: null, offset: 0 });
+    g.items.push(newItem(el.value));
     if (g.items.length === 2 && g.layout === 'grid') g.layout = P.grid.layout;
     S.selSeg = g.id;
     afterMediaChange();
@@ -1638,8 +1784,21 @@ $('#segList').addEventListener('change', e => {
   const it = g.items.find(x => x.id === el.closest('.seg-item').dataset.item);
   const m = it && mediaById(it.mid);
   if (!m) return;
+  if (k === 'motion' || k === 'ifit') {
+    commit();
+    it[k === 'ifit' ? 'fit' : 'motion'] = el.value;
+    afterMediaChange();
+    return;
+  }
   const v = el.value.trim();
   let t = parseTime(v);
+  if (isImageMedia(m) && k === 'len') {
+    if (!Number.isFinite(t) || t <= 0) { renderMediaPanel(); return toast('請輸入秒數，例如 5 或 2.5', true); }
+    commit();
+    it.len = Math.max(MIN_LEN, Math.round(t * 1000) / 1000);
+    afterMediaChange();
+    return;
+  }
   if (k === 'len' && (!v || v === '到結尾')) t = null;
   else if (!Number.isFinite(t) || t < 0) { renderMediaPanel(); return toast('時間格式例如 00:05.000', true); }
   commit();
@@ -1660,6 +1819,55 @@ $('#gridGap').addEventListener('input', e => {
 $('#gridBg').addEventListener('input', e => { P.grid.bg = e.target.value; syncLayers(false); commitSoon(); });
 $('#canvasPreset').addEventListener('change', e => { P.canvas.preset = e.target.value; afterMediaChange(); });
 $('#addMediaBtn').addEventListener('click', () => $('#videoInput').click());
+
+// 圖片共用設定：新圖片的預設值，也可以一次套用到所有圖片
+const imageItems = () => P.segments.flatMap(g => g.items.filter(it => isImageMedia(mediaById(it.mid))));
+$('#imgDur').addEventListener('change', e => {
+  const v = parseFloat(e.target.value);
+  if (!(v > 0)) { e.target.value = P.slide.dur; return toast('請輸入秒數，例如 5', true); }
+  P.slide.dur = Math.max(MIN_LEN, Math.round(v * 100) / 100);
+  commitSoon();
+});
+$('#imgMotion').addEventListener('change', e => { P.slide.motion = e.target.value; commitSoon(); });
+$('#imgFit').addEventListener('change', e => { P.slide.fit = e.target.value; commitSoon(); });
+$('#imgSettings').addEventListener('click', e => {
+  const b = e.target.closest('button[data-img]');
+  if (!b) return;
+  const items = imageItems();
+  if (!items.length) return toast('段落裡還沒有圖片', true);
+  if (b.dataset.img === 'music') return fitImagesToMusic();
+  commit();
+  for (const it of items) {
+    if (b.dataset.img === 'dur') it.len = P.slide.dur;
+    else if (b.dataset.img === 'motion') it.motion = P.slide.motion;
+    else if (b.dataset.img === 'fit') it.fit = P.slide.fit;
+  }
+  afterMediaChange();
+  toast(`已套用到 ${items.length} 張圖片`);
+});
+
+/** 讓只有一張圖片的段落平均分配時間，使整支影片剛好等於配樂的長度 */
+function fitImagesToMusic() {
+  const solo = S.segs.filter(sg => sg.n === 1 && isImageMedia(mediaById(sg.g.items[0].mid)));
+  if (!solo.length) return toast('沒有「單張圖片」的段落可以調整', true);
+  // 預設目標：配樂本身的長度（循環的配樂只算一輪）
+  let target = 0;
+  for (const a of P.audio) {
+    const natural = a.loop ? Math.max(0, (a.srcDur || 0) - (a.in || 0)) : a.end - a.start;
+    target = Math.max(target, a.start + natural);
+  }
+  const ans = prompt(`要讓整支影片的長度變成幾秒？\n（單張圖片的段落會平均分配時間，影片段落不變）`, target ? target.toFixed(1) : S.duration.toFixed(1));
+  if (ans == null) return;
+  const total = parseTime(ans);
+  if (!Number.isFinite(total) || total <= 0) return toast('請輸入秒數，例如 95 或 01:35', true);
+  const fixed = S.duration - solo.reduce((a, sg) => a + sg.dur, 0);
+  const each = (total - fixed) / solo.length;
+  if (each < 0.5) return toast(`時間不夠：扣掉影片段落後，每張圖片只剩 ${Math.max(0, each).toFixed(2)} 秒`, true);
+  commit();
+  for (const sg of solo) sg.g.items[0].len = Math.round(each * 1000) / 1000;
+  afterMediaChange();
+  toast(`已調整 ${solo.length} 張圖片，每張 ${each.toFixed(2)} 秒，總長 ${fmtTime(S.duration, false)}`);
+}
 $('#splitSegBtn').addEventListener('click', splitSegment);
 $('#splitBtn').addEventListener('click', splitSegment);
 
@@ -1916,7 +2124,9 @@ function renderFxPanel() {
     if (out && out.tagName === 'OUTPUT') out.textContent = P.fx[el.dataset.fx] + ' 秒';
   }
   $('#transBox').classList.toggle('disabled', S.segs.length < 2);
-  $('#transHint').textContent = S.segs.length < 2 ? '有兩個以上的段落才會有轉場（轉場用在段落與段落之間）。' : '轉場用在段落與段落之間。';
+  $('#transHint').textContent = S.segs.length < 2 ? '有兩個以上的段落才會有轉場（轉場用在段落與段落之間）。'
+    : P.fx.trans === 'cross' ? '交叉淡化：每一段開頭的這段時間，上一段的最後畫面會慢慢變成這一段（適合照片幻燈片；影片的話上一段會停在最後一格）。'
+    : '轉場用在段落與段落之間。';
   $('#lookList').innerHTML = P.media.length ? P.media.map((m, i) => `<div class="media-card look-card" data-id="${m.id}">
       <div class="mc-head"><span class="mc-idx">${i + 1}</span><span class="mc-name" title="${escapeHtml(m.name)}">${escapeHtml(m.name)}</span></div>
       <div class="mc-row"><span class="muted">濾鏡</span><select data-l="look">${LOOKS.map(([k, l]) => `<option value="${k}"${m.look === k ? ' selected' : ''}>${l}</option>`).join('')}</select>
@@ -1933,7 +2143,8 @@ $('#tab-fx').addEventListener('input', e => {
     P.fx[k] = el.tagName === 'SELECT' ? el.value : parseFloat(el.value);
     const out = el.nextElementSibling;
     if (out && out.tagName === 'OUTPUT') out.textContent = P.fx[k] + ' 秒';
-    syncLayers(false);
+    if (k === 'trans') renderFxPanel();
+    syncLayers(true);
     requestRender();
     commitSoon();
     return;
@@ -2214,9 +2425,11 @@ function renderTimeline() {
       const missing = !S.files.has(L.m.id);
       const multi = S.segs[L.segIdx].n > 1;
       const cls = (missing ? ' missing' : '') + (S.selSeg === L.seg.id ? ' sel' : '') + (L.segIdx % 2 ? ' alt' : '') + (multi ? ' movable' : '');
-      const tip = `段落 ${L.segIdx + 1}：${L.m.name}\n時間軸 ${fmtTime(L.start)} → ${fmtTime(L.start + L.dur)}\n影片 ${fmtTime(L.in)} → ${fmtTime(L.in + L.dur)}` +
-        '\n拖左右邊緣可以修剪頭尾' + (multi ? '，拖中間調整延後出現的時間' : '') + (missing ? '\n⚠ 尚未開啟這個檔案' : '');
-      return `<div class="blk media${cls}" data-kind="media" data-id="${L.key}" data-seg="${L.seg.id}" style="left:${timeToX(L.start)}px;width:${Math.max(3, timeToX(L.dur))}px;top:${2 + L.lane * LANE_H}px" title="${escapeHtml(tip)}">${missing ? '⚠ ' : ''}${L.segIdx + 1}・${escapeHtml(L.m.name)}</div>`;
+      const img = isImageMedia(L.m);
+      const tip = `段落 ${L.segIdx + 1}：${L.m.name}\n時間軸 ${fmtTime(L.start)} → ${fmtTime(L.start + L.dur)}\n` +
+        (img ? `圖片顯示 ${+L.dur.toFixed(2)} 秒\n拖左右邊緣可以調整秒數` : `影片 ${fmtTime(L.in)} → ${fmtTime(L.in + L.dur)}\n拖左右邊緣可以修剪頭尾`) +
+        (multi ? '，拖中間調整延後出現的時間' : '') + (missing ? '\n⚠ 尚未開啟這個檔案' : '');
+      return `<div class="blk media${cls}${img ? ' img' : ''}" data-kind="media" data-id="${L.key}" data-seg="${L.seg.id}" style="left:${timeToX(L.start)}px;width:${Math.max(3, timeToX(L.dur))}px;top:${2 + L.lane * LANE_H}px" title="${escapeHtml(tip)}">${missing ? '⚠ ' : ''}${L.segIdx + 1}・${img ? '🖼 ' : ''}${escapeHtml(L.m.name)}</div>`;
     }).join('');
   }
 
@@ -2443,6 +2656,10 @@ tlInner.addEventListener('pointermove', e => {
       if (Math.abs(timeToX(abs) - timeToX(player.currentTime)) < 6) o = Math.max(0, player.currentTime - tlDrag.segStart);
       if (timeToX(o) < 6) o = 0;
       it.offset = r3(o);
+    } else if (isImageMedia(m)) {
+      // 圖片：拖右邊緣改變顯示秒數；拖左邊緣也是（往左拉變長）
+      const len = tlDrag.side === 'r' ? tlDrag.len0 + dt : tlDrag.len0 - dt;
+      it.len = r3(Math.max(MIN_LEN, len));
     } else if (tlDrag.side === 'r') {
       // 修剪結尾
       const full = m.duration - tlDrag.in0;
@@ -3611,6 +3828,20 @@ $('#exCancelBtn').addEventListener('click', async () => {
   try { if (exportJob.output) await exportJob.output.cancel(); } catch { /* ignore */ }
 });
 
+/** 輸出用：把圖片解碼成剛好夠用的大小（窗格大小再多留一點給放大效果） */
+async function imageForExport(rt, w, h) {
+  const img = new Image();
+  img.src = rt.url;
+  await img.decode();
+  const iw = img.naturalWidth || w, ih = img.naturalHeight || h;
+  const k = Math.min(1, Math.max(w / iw, h / ih) * 1.25);
+  try {
+    return await createImageBitmap(img, { resizeWidth: Math.max(1, Math.round(iw * k)), resizeHeight: Math.max(1, Math.round(ih * k)), resizeQuality: 'high' });
+  } catch {
+    return img;                     // 例如沒有尺寸的 SVG：直接畫
+  }
+}
+
 /** 依序讀取一支影片的畫面（已縮放成窗格大小），可跳到任意時間 */
 class FrameReader {
   constructor(track, w, h, fit) {
@@ -3734,12 +3965,13 @@ async function exportVideo(opt, fileHandle, onProgress) {
   const job = exportJob;
   onProgress(0, '讀取影片…');
 
-  // 每支影片開啟一次
+  // 每支影片開啟一次（圖片不用，畫到的時候才解碼）
   const srcs = new Map();
   for (const L of S.layers) {
     if (srcs.has(L.m.id)) continue;
     const rt = S.files.get(L.m.id);
-    if (!rt) throw new Error(`尚未開啟影片「${L.m.name}」`);
+    if (!rt) throw new Error(`尚未開啟${isImageMedia(L.m) ? '圖片' : '影片'}「${L.m.name}」`);
+    if (rt.isImage) { srcs.set(L.m.id, { image: rt, at: null }); continue; }
     const input = new MB.Input({ source: new MB.BlobSource(rt.file), formats: MB.ALL_FORMATS });
     const vt = await input.getPrimaryVideoTrack();
     if (!vt) throw new Error(`「${L.m.name}」找不到影像軌`);
@@ -3758,7 +3990,7 @@ async function exportVideo(opt, fileHandle, onProgress) {
   const W = Math.max(2, Math.round(OW * scale / 2) * 2);
   const H = Math.max(2, Math.round(OH * scale / 2) * 2);
 
-  let fps = Math.min(60, Math.max(...[...srcs.values()].map(s => s.fps)));
+  let fps = Math.min(60, Math.max(...[...srcs.values()].filter(s => s.fps).map(s => s.fps)));
   if (Math.abs(fps - Math.round(fps)) < 0.02) fps = Math.round(fps);
   if (!(fps > 0)) fps = 30;
 
@@ -3812,8 +4044,24 @@ async function exportVideo(opt, fileHandle, onProgress) {
       const r = L.rect;
       const x = Math.round(r.x * W), y = Math.round(r.y * H);
       const w = Math.max(2, Math.round((r.x + r.w) * W) - x), h = Math.max(2, Math.round((r.y + r.h) * H) - y);
-      return { L, x, y, w, h, filter: lookFilter(L.m), reader: new FrameReader(srcs.get(L.m.id).vt, w, h, L.fit) };
+      const src = srcs.get(L.m.id);
+      return { L, x, y, w, h, filter: lookFilter(L.m), image: src.image || null, bmp: null,
+        reader: src.image ? null : new FrameReader(src.vt, w, h, L.fit) };
     });
+    const release = async vl => {
+      if (vl.reader) await vl.reader.close().catch(() => {});
+      if (vl.bmp && vl.bmp.close) vl.bmp.close();
+      vl.bmp = null;
+    };
+    // 交叉淡化：記住上一段最後一個畫面（不含字幕），下一段開頭疊在它上面慢慢浮現
+    const crossOn = P.fx.trans === 'cross' && S.segs.length > 1;
+    let snap = null, snapCtx = null, seg = null, segCtx = null;
+    if (crossOn) {
+      // snap：上一段最後一個畫面；seg：這一段先完整畫好，再整張以透明度疊上去（避免背景與各窗格的透明度疊加變暗）
+      [snap, seg] = [0, 0].map(() => Object.assign(document.createElement('canvas'), { width: W, height: H }));
+      snapCtx = snap.getContext('2d', { alpha: false });
+      segCtx = seg.getContext('2d', { alpha: false });
+    }
     try {
       for (const [a, b] of ranges) {
         const n = Math.max(1, Math.ceil((b - a) * fps - 1e-6));
@@ -3821,14 +4069,16 @@ async function exportVideo(opt, fileHandle, onProgress) {
           if (job.cancelled) return;
           const T = a + k / fps;
           const cur = segAt(T);
-          ctx.fillStyle = cur && cur.n > 1 ? P.grid.bg : '#000000';
-          ctx.fillRect(0, 0, W, H);
+          const cross = crossOn ? crossAt(T) : null;
+          const dc = cross ? segCtx : ctx;        // 這一格的影像先畫到哪裡
+          dc.fillStyle = cur && cur.n > 1 ? P.grid.bg : '#000000';
+          dc.fillRect(0, 0, W, H);
           for (const vl of vls) {
             if (vl.closed) continue;
             if (T >= vl.L.segEnd && !(cur && cur.id === vl.L.seg.id)) {
-              // 段落結束：釋放解碼器
+              // 段落結束：釋放解碼器 / 圖片
               vl.closed = true;
-              await vl.reader.close().catch(() => {});
+              await release(vl);
               continue;
             }
             if (!cur || cur.id !== vl.L.seg.id) continue;
@@ -3838,12 +4088,23 @@ async function exportVideo(opt, fileHandle, onProgress) {
               if (!vl.L.hold && T < S.duration - 1e-3) continue;
               local = Math.max(0, vl.L.dur - 0.001);
             }
+            if (vl.image) {
+              if (!vl.bmp) vl.bmp = await imageForExport(vl.image, vl.w, vl.h);
+              drawImageLayer(dc, vl.bmp, vl.x, vl.y, vl.w, vl.h, vl.L.fit, motionAt(vl.L.it, local / vl.L.dur), vl.filter);
+              continue;
+            }
             const c = await vl.reader.frameAt(vl.L.in + local);
             if (!c) continue;
-            if (vl.filter !== 'none') ctx.filter = vl.filter;
-            ctx.drawImage(c, vl.x, vl.y, vl.w, vl.h);
-            if (vl.filter !== 'none') ctx.filter = 'none';
+            if (vl.filter !== 'none') dc.filter = vl.filter;
+            dc.drawImage(c, vl.x, vl.y, vl.w, vl.h);
+            if (vl.filter !== 'none') dc.filter = 'none';
           }
+          if (cross) {
+            ctx.drawImage(snap, 0, 0);
+            ctx.globalAlpha = cross.p;
+            ctx.drawImage(seg, 0, 0);
+            ctx.globalAlpha = 1;
+          } else if (crossOn) snapCtx.drawImage(canvas, 0, 0);
           renderOverlay(ctx, W, H, T, renderOpt);
           const outT = mapTime(T, cuts);
           await videoSource.add(outT, 1 / fps);
@@ -3853,7 +4114,7 @@ async function exportVideo(opt, fileHandle, onProgress) {
       }
       videoSource.close();
     } finally {
-      for (const vl of vls) await vl.reader.close().catch(() => {});
+      for (const vl of vls) await release(vl);
     }
   };
 
@@ -4036,7 +4297,7 @@ window.addEventListener('drop', e => {
   // 拖到「音訊」分頁的影片也當成音檔（只取聲音）
   const toAudio = e.target.closest && e.target.closest('#tab-audio');
   const auds = files.filter(f => isAudioFile(f) || (toAudio && isVideoFile(f)));
-  const vids = files.filter(f => isVideoFile(f) && !auds.includes(f));
+  const vids = files.filter(f => isVisualFile(f) && !auds.includes(f));
   if (vids.length) addMediaFiles(vids).then(() => { if (auds.length) addAudioFiles(auds); });
   else if (auds.length) addAudioFiles(auds);
 });
@@ -4104,5 +4365,5 @@ layoutStage();
 loadStoredFonts();
 
 // 測試用
-window.__editor = { get P() { return P; }, S, player, afterMediaChange, splitSegment, mergeWithPrev, moveSegment, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText, parseMasks, makeMasker, unmaskText, buildTranslationRequest, aiPrefs, seek };
+window.__editor = { get P() { return P; }, S, player, afterMediaChange, splitSegment, mergeWithPrev, moveSegment, AE, audioCache, clipBuf, fxAt, lookFilter, addGenSound, addAudioFiles, importFontFiles, userFonts, computeLayers, gridRects, renderAll, commit, mapTime, mergedCuts, keptRanges, buildSubtitleFile, parseSubtitleFile, wrapText, parseMasks, makeMasker, unmaskText, buildTranslationRequest, aiPrefs, seek, crossAt, motionAt, fitImagesToMusic, exportVideo };
 })();

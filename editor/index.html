@@ -10,7 +10,7 @@
   <!-- ================= 工具列 ================= -->
   <header id="toolbar">
     <h1>🎞️ 多語字幕編輯器</h1>
-    <button class="primary" id="openVideoBtn" title="加入影片，可一次選多支 (Ctrl+O)">＋ 加入影片</button>
+    <button class="primary" id="openVideoBtn" title="加入影片或圖片，可一次選多個 (Ctrl+O)">＋ 加入影片 / 圖片</button>
     <button id="openProjBtn" title="開啟之前儲存的專案檔 (.json)">開啟專案</button>
     <button id="saveProjBtn" title="儲存專案 (Ctrl+S)">儲存專案</button>
     <span class="sep"></span>
@@ -27,7 +27,7 @@
     <span id="saveState" class="muted"></span>
     <button class="primary" id="exportBtn" title="輸出字幕檔或影片 (Ctrl+E)">輸出 ⇩</button>
     <button id="helpBtn" title="說明與快捷鍵 (?)">？</button>
-    <input type="file" id="videoInput" accept="video/*,.mkv,.mov,.m4v,.webm" multiple hidden>
+    <input type="file" id="videoInput" accept="video/*,image/*,.mkv,.mov,.m4v,.webm,.heic,.heif" multiple hidden>
     <input type="file" id="projInput" accept=".json,application/json" hidden>
     <input type="file" id="subInput" accept=".srt,.vtt,text/vtt" hidden>
   </header>
@@ -39,10 +39,10 @@
         <div id="layers"></div>
         <canvas id="overlay"></canvas>
         <div id="stageEmpty">
-          <div class="big">加入影片開始編輯</div>
-          <div>按上方「＋ 加入影片」或把影片拖進來，可以一次選多支</div>
-          <div>多支影片可以前後接續，某些段落也可以多窗格同畫面</div>
-          <div class="muted">影片只在你的電腦上處理，不會上傳</div>
+          <div class="big">加入影片或圖片開始編輯</div>
+          <div>按上方「＋ 加入影片 / 圖片」或把檔案拖進來，可以一次選多個</div>
+          <div>多支影片可以前後接續，某些段落也可以多窗格同畫面；多張圖片可以做成照片幻燈片</div>
+          <div class="muted">檔案只在你的電腦上處理，不會上傳</div>
         </div>
       </div>
 
@@ -108,13 +108,23 @@
 
       <div class="tab" id="tab-media">
         <h3 class="first">段落（依序播放）</h3>
-        <p class="hint">影片由一個個段落前後接成。段落裡放一支影片＝單一畫面；放兩支以上＝多窗格同畫面。
+        <p class="hint">影片由一個個段落前後接成。段落裡放一個影片或圖片＝單一畫面；放兩個以上＝多窗格同畫面。圖片預設每張 5 秒，可以做成照片幻燈片。
           用「✂ 分割」(<kbd>S</kbd>) 在播放頭把段落切開，用「⤒ 合併」把兩段變成同一個畫面，也可以在段落裡「再放一支影片」。</p>
         <div class="tab-actions">
-          <button class="primary" id="addMediaBtn">＋ 加入影片</button>
+          <button class="primary" id="addMediaBtn" title="可以一次選多個影片和圖片（依檔名排序）">＋ 加入影片 / 圖片</button>
           <button id="splitSegBtn" title="在播放頭位置把段落切成兩段 (S)">✂ 在播放頭分割段落</button>
         </div>
         <div id="segList"></div>
+        <div id="imgSettings" hidden>
+          <h3>圖片（幻燈片）</h3>
+          <div class="form-grid">
+            <label>每張秒數</label><div class="inline-row"><input type="number" id="imgDur" min="0.5" max="600" step="0.5" class="mono" style="width:70px"> 秒 <button data-img="dur">套用到全部圖片</button></div>
+            <label>動態效果</label><div class="inline-row"><select id="imgMotion"></select><button data-img="motion">套用到全部</button></div>
+            <label>畫面</label><div class="inline-row"><select id="imgFit"></select><button data-img="fit">套用到全部</button></div>
+            <label>配合配樂</label><div class="inline-row"><button data-img="music" title="單張圖片的段落平均分配時間，讓整支影片剛好等於配樂長度">⇔ 依配樂長度平均分配</button></div>
+          </div>
+          <p class="hint">這些是新加入圖片的預設值；按「套用到全部」會改掉所有圖片。每張圖片也可以在段落卡片上個別設定。段落之間想要照片漸漸變成下一張，到「特效」分頁把轉場設成「交叉淡化」。</p>
+        </div>
         <div id="gridSettings" hidden>
           <h3>多窗格共用設定</h3>
           <div class="form-grid">
@@ -122,7 +132,7 @@
             <label>背景顏色</label><input type="color" id="gridBg">
           </div>
         </div>
-        <h3>影片素材</h3>
+        <h3>素材（影片 / 圖片）</h3>
         <div id="mediaList"></div>
         <h3>輸出畫面尺寸</h3>
         <select id="canvasPreset"></select>
@@ -161,15 +171,16 @@
         <p class="hint">從黑畫面淡入、最後淡出到黑畫面，聲音也會一起淡入淡出。0 秒 = 不使用。</p>
 
         <div id="transBox">
-          <h3>影片之間的轉場</h3>
+          <h3>段落之間的轉場</h3>
           <div class="form-grid">
             <label>轉場效果</label>
             <select data-fx="trans">
               <option value="none">無（直接切換）</option>
+              <option value="cross">交叉淡化（前一段漸漸變成下一段）</option>
               <option value="black">黑場（淡出再淡入）</option>
               <option value="white">閃白</option>
             </select>
-            <label>轉場長度</label><div class="range"><input type="range" data-fx="transDur" min="0.2" max="2" step="0.1"><output></output></div>
+            <label>轉場長度</label><div class="range"><input type="range" data-fx="transDur" min="0.2" max="3" step="0.1"><output></output></div>
           </div>
         </div>
         <p class="hint" id="transHint"></p>
@@ -415,7 +426,7 @@
       <h2>使用說明</h2>
       <h3>基本流程</h3>
       <ol class="steps">
-        <li>加入影片（取得授權的檔案）。每支影片會成為一個段落，依序播放；在「素材」分頁可以調整段落順序、分割段落，或把兩段合併成多窗格同畫面。</li>
+        <li>加入影片或圖片（取得授權的檔案）。每個檔案會成為一個段落，依序播放（圖片預設每張 5 秒）；在「素材」分頁可以調整段落順序、分割段落，或把兩段合併成多窗格同畫面。多張圖片可以設定動態效果（慢慢放大、平移），轉場選「交叉淡化」就是照片幻燈片。</li>
         <li>在「字幕」分頁逐句新增字幕：播放到開始的地方按 <kbd>N</kbd>，打字，按 <kbd>Enter</kbd> 接著下一句。</li>
         <li>用 <kbd>[</kbd> <kbd>]</kbd> 把選取的字幕開始 / 結束對齊到目前播放位置，或在時間軸上直接拖曳。</li>
         <li>在「註解」分頁加上你自己的說明文字框，在畫面上拖曳擺放位置。</li>

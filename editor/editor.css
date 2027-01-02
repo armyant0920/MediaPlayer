@@ -44,7 +44,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.primary:hover:not(:disabled) { background: #6a9dff; border-color: #6a9dff; }
 button.danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
 button.on { background: var(--accent-soft); border-color: var(--accent); }
-input[type="text"], input[type="search"], input:not([type]), textarea {
+input[type="text"], input[type="search"], input[type="number"], input:not([type]), textarea {
   background: #0c0e12;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -556,3 +556,13 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.6); }
 .tr-stats { font-size: 12.5px; color: var(--muted); margin: 4px 0 6px; }
 #trPreviewText { font: 12px var(--mono); background: rgba(0,0,0,0.25); }
 .ec-private { margin-left: 10px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+/* 圖片窗格：外框裁切，背景模糊、前景可放大平移 */
+#layers .imglayer { position: absolute; overflow: hidden; background: #000; }
+#layers .imglayer img { position: absolute; inset: 0; width: 100%; height: 100%; user-select: none; -webkit-user-drag: none; }
+#layers .imglayer .fg { transform-origin: 50% 50%; }
+#layers .imglayer .bg { object-fit: cover; transform: scale(1.12); display: none; }
+#layers .imglayer.blur .bg { display: block; }
+.blk.media.img { background: rgba(250, 204, 21, 0.22); border-color: rgba(250, 204, 21, 0.8); }
+.blk.media.img.alt { background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.65); }
+#imgSettings .inline-row input[type="number"] { padding: 3px 6px; }
