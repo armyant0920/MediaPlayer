@@ -688,14 +688,28 @@
     else addItems(items, addModeSel.value, { folder: true, dirs });
   }
 
-  // 拖曳進來的東西：可能包含資料夾（要在 drop 事件當下就取得 entry）
+  // 拖曳進來的東西：可能包含資料夾。handle / entry 都要在 drop 事件當下就取得。
+  // 直接雙擊開啟（file://）時，Chrome 舊的 entry 讀法會失敗，所以優先用新的 getAsFileSystemHandle（還能記住資料夾）
   function readDropped(dt) {
-    const entries = Array.from(dt.items || []).map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
-    if (!entries.some(e => e.isDirectory)) return Promise.resolve({ items: Array.from(dt.files).map(f => itemOf(f)), folder: false });
+    const list = Array.from(dt.items || []).filter(i => i.kind === 'file');
+    const handleP = list.map(i => (i.getAsFileSystemHandle ? i.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null)));
+    const entries = list.map(i => (i.webkitGetAsEntry ? i.webkitGetAsEntry() : null));
+    const files = Array.from(dt.files);
+    if (!entries.some(e => e && e.isDirectory)) return Promise.resolve({ items: files.map(f => itemOf(f)), folder: false, dirs: [] });
     return (async () => {
-      const out = [];
-      for (const e of entries) await walkEntry(e, out);
-      return { items: out, folder: true };
+      const out = [], dirs = [];
+      const handles = await Promise.all(handleP);
+      for (let k = 0; k < list.length; k++) {
+        const h = handles[k], en = entries[k];
+        try {
+          if (h && h.kind === 'directory') { await readDirHandle(h, h.name, out); dirs.push(h); continue; }
+          if (h && h.kind === 'file') { out.push(itemOf(await h.getFile())); continue; }
+        } catch { /* 改用舊的讀法 */ }
+        if (en) await walkEntry(en, out);
+        else if (files[k]) out.push(itemOf(files[k]));
+      }
+      if (!out.length) toast('瀏覽器讀不到拖進來的資料夾內容，請改按「📁 加入資料夾」選取');
+      return { items: out, folder: true, dirs };
     })();
   }
   async function walkEntry(entry, out) {
@@ -885,11 +899,11 @@
       el.classList.remove('drop-target');
       dragDepth = 0;
       document.body.classList.remove('dragging');
-      readDropped(e.dataTransfer).then(({ items, folder }) => {
+      readDropped(e.dataTransfer).then(({ items, folder, dirs }) => {
         items = usable(items);
         if (!items.length) return;
-        if (pane.list) appendToList(pane, items);
-        else if (folder) addItems(items, 'slide', { folder: true });
+        if (pane.list) appendToList(pane, items, dirs);
+        else if (folder) addItems(items, 'slide', { folder: true, dirs });
         else {
           showFile(pane, items[0].file, items[0].path);
           if (items.length > 1) addItems(items.slice(1));
@@ -1558,7 +1572,7 @@
     queueEl.classList.remove('drop-target');
     dragDepth = 0;
     document.body.classList.remove('dragging');
-    readDropped(e.dataTransfer).then(({ items, folder }) => addItems(items, 'queue', { folder }));
+    readDropped(e.dataTransfer).then(({ items, folder }) => { if (items.length) addItems(items, 'queue', { folder }); });
   });
 
   function toggleQueue(show = queueEl.hidden) {
@@ -1701,7 +1715,7 @@
     e.preventDefault();
     dragDepth = 0;
     document.body.classList.remove('dragging');
-    readDropped(e.dataTransfer).then(({ items, folder }) => addItems(items, addModeSel.value, { folder }));
+    readDropped(e.dataTransfer).then(({ items, folder, dirs }) => { if (items.length) addItems(items, addModeSel.value, { folder, dirs }); });
   });
 
   // ---------- 快捷鍵 ----------
