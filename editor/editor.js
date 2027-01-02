@@ -1372,9 +1372,9 @@ function loadMediaFile(m, file) {
 }
 
 /** 加入影片或圖片（也用來重新連結專案中尚未開啟的檔案） */
-async function addMediaFiles(fileList, relinkId = null) {
+async function addMediaFiles(fileList, relinkId = null, keepOrder = false) {
   const files = Array.from(fileList).filter(isVisualFile);
-  if (files.length > 1) files.sort((a, b) => fileCollator.compare(a.name, b.name));
+  if (files.length > 1 && !keepOrder) files.sort((a, b) => fileCollator.compare(a.name, b.name));
   if (!files.length) return;
   commit();
   const wasEmpty = !P.media.length && !P.subtitles.length && !P.comments.length;
@@ -4282,12 +4282,60 @@ const hasFiles = e => Array.from(e.dataTransfer?.types || []).includes('Files');
 window.addEventListener('dragenter', e => { if (hasFiles(e)) { dragDepth++; document.body.classList.add('dragging'); } });
 window.addEventListener('dragleave', e => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dragging'); } });
 window.addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
-window.addEventListener('drop', e => {
+/** 拖進來的檔案；資料夾會展開成裡面所有的檔案（依路徑排序）。
+ *  handle / entry 要在 drop 事件當下取得；直接雙擊開啟（file://）時舊的 entry 讀法會失敗，所以優先用 getAsFileSystemHandle */
+function droppedFiles(dt) {
+  const list = Array.from(dt.items || []).filter(i => i.kind === 'file');
+  const handleP = list.map(i => (i.getAsFileSystemHandle ? i.getAsFileSystemHandle().catch(() => null) : Promise.resolve(null)));
+  const entries = list.map(i => (i.webkitGetAsEntry ? i.webkitGetAsEntry() : null));
+  const files = Array.from(dt.files);
+  if (!entries.some(en => en && en.isDirectory)) return Promise.resolve({ files, folder: false });
+  const out = [];
+  const walkHandle = async (dir, prefix) => {
+    for await (const [name, h] of dir.entries()) {
+      if (name.startsWith('.')) continue;
+      if (h.kind === 'directory') await walkHandle(h, prefix + '/' + name);
+      else out.push({ f: await h.getFile(), path: prefix + '/' + name });
+    }
+  };
+  const walkEntry = async (en, prefix) => {
+    if (en.name.startsWith('.')) return;
+    if (en.isFile) {
+      const f = await new Promise((res, rej) => en.file(res, rej)).catch(() => null);
+      if (f) out.push({ f, path: prefix + en.name });
+      return;
+    }
+    const reader = en.createReader();
+    for (;;) {
+      const batch = await new Promise((res, rej) => reader.readEntries(res, rej)).catch(() => []);
+      if (!batch.length) break;
+      for (const x of batch) await walkEntry(x, prefix + en.name + '/');
+    }
+  };
+  return (async () => {
+    const handles = await Promise.all(handleP);
+    for (let k = 0; k < list.length; k++) {
+      const h = handles[k], en = entries[k];
+      try {
+        if (h && h.kind === 'directory') { await walkHandle(h, h.name); continue; }
+        if (h && h.kind === 'file') { out.push({ f: await h.getFile(), path: h.name }); continue; }
+      } catch { /* 改用舊的讀法 */ }
+      if (en) await walkEntry(en, '');
+      else if (files[k]) out.push({ f: files[k], path: files[k].name });
+    }
+    if (!out.length) toast('瀏覽器讀不到拖進來的資料夾內容，請改用「＋ 加入影片 / 圖片」選取檔案', true);
+    out.sort((a, b) => fileCollator.compare(a.path, b.path));
+    return { files: out.map(x => x.f), folder: true };
+  })();
+}
+
+window.addEventListener('drop', async e => {
   if (!hasFiles(e)) return;
   e.preventDefault();
   dragDepth = 0;
   document.body.classList.remove('dragging');
-  const files = Array.from(e.dataTransfer.files);
+  const toAudio = e.target.closest && e.target.closest('#tab-audio');
+  const { files, folder } = await droppedFiles(e.dataTransfer);
   for (const f of files) {
     if (/\.json$/i.test(f.name)) openProjectFile(f);
     else if (/\.(srt|vtt)$/i.test(f.name)) importSubtitleFile(f);
@@ -4295,10 +4343,10 @@ window.addEventListener('drop', e => {
   const fonts = files.filter(f => /\.(ttf|otf|woff2?)$/i.test(f.name));
   if (fonts.length) importFontFiles(fonts);
   // 拖到「音訊」分頁的影片也當成音檔（只取聲音）
-  const toAudio = e.target.closest && e.target.closest('#tab-audio');
   const auds = files.filter(f => isAudioFile(f) || (toAudio && isVideoFile(f)));
   const vids = files.filter(f => isVisualFile(f) && !auds.includes(f));
-  if (vids.length) addMediaFiles(vids).then(() => { if (auds.length) addAudioFiles(auds); });
+  if (folder && files.length && !vids.length && !auds.length) toast('資料夾裡沒有可以使用的影片、圖片或音檔', true);
+  if (vids.length) addMediaFiles(vids, null, folder).then(() => { if (auds.length) addAudioFiles(auds); });
   else if (auds.length) addAudioFiles(auds);
 });
 
