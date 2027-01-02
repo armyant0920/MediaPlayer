@@ -161,9 +161,22 @@
     padding: 2px 8px; border-radius: 6px; background: rgba(0,0,0,0.55); color: #fff; font-size: 14px;
   }
   .pane.done .slide::after { content: '播完了 · 按 ⏭ 或空白鍵從頭播放'; font-size: 12px; }
-  .pane-bar [data-act="prev"], .pane-bar [data-act="cfg"] { display: none; }
-  .pane.has-list .pane-bar [data-act="prev"],
+  .pane-bar [data-act="cfg"] { display: none; }
   .pane.has-list .pane-bar [data-act="cfg"], .pane.is-image .pane-bar [data-act="cfg"] { display: inline-block; }
+  .pane-bar [data-act="prev"].dim { opacity: 0.4; }
+  /* 圖片左右兩側的上一張 / 下一張（滑鼠移過去才出現） */
+  .slide .nav {
+    position: absolute; top: 0; bottom: 0; width: 16%; min-width: 44px; max-width: 110px; z-index: 6;
+    display: flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 0; padding: 0; background: transparent;
+    color: #fff; font-size: 44px; line-height: 1; text-shadow: 0 1px 6px #000;
+    opacity: 0; transition: opacity .15s, background .15s; cursor: pointer;
+  }
+  .slide .nav.prev { left: 0; } .slide .nav.next { right: 0; }
+  .slide:hover .nav { opacity: 0.55; }
+  .slide .nav:hover { opacity: 1; background: linear-gradient(to var(--to), transparent, rgba(0,0,0,0.35)); border: 0; }
+  .slide .nav.prev { --to: left; } .slide .nav.next { --to: right; }
+  .slide .nav[disabled] { display: none; }
   .pane.is-image .pane-bar [data-act="speed"] { display: none; }
   .pane.is-image:not(.has-list) .pane-bar [data-act="loop"] { display: none; }
   .pane:fullscreen { border: 0; border-radius: 0; }
@@ -442,7 +455,8 @@
         <tr><td><kbd>Space</kbd> / <kbd>K</kbd></td><td>播放 / 暫停目前窗格</td></tr>
         <tr><td><kbd>Shift</kbd>+<kbd>Space</kbd></td><td>全部播放 / 全部暫停</td></tr>
         <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>影片：倒退 / 快轉 5 秒（加 <kbd>Shift</kbd> 為 30 秒）；圖片：上一張 / 下一張</td></tr>
-        <tr><td><kbd>PageUp</kbd> <kbd>PageDown</kbd></td><td>幻燈片上一個 / 下一個（播影片時也可以用）</td></tr>
+        <tr><td><kbd>PageUp</kbd> <kbd>PageDown</kbd></td><td>上一個 / 下一個（播影片時也可以用）。一般窗格的上一個是這個窗格剛才播過的檔案</td></tr>
+        <tr><td>⏮ ‹ ›</td><td>標題列的 ⏮ 回到上一個；滑鼠移到圖片左右兩側會出現 ‹ › 可以直接點</td></tr>
         <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>目前窗格減速 / 加速</td></tr>
         <tr><td><kbd>M</kbd></td><td>目前窗格靜音 / 開聲音</td></tr>
         <tr><td><kbd>N</kbd></td><td>目前窗格換下一個（幻燈片換下一張，一般窗格換播待播清單的下一個）</td></tr>
@@ -681,7 +695,7 @@
       <div class="pane-bar">
         <span class="idx"></span>
         <span class="name"></span>
-        <button data-act="prev" title="上一張 (←)">⏮</button>
+        <button data-act="prev" title="上一個 (PageUp；圖片也可以按 ←)">⏮</button>
         <button data-act="sound" title="聲音開關 (M)"></button>
         <button data-act="next" title="下一個 (N)">⏭</button>
         <button data-act="speed" title="播放速度（點擊切換，[ ] 鍵調整）">1x</button>
@@ -693,7 +707,8 @@
       </div>
       <div class="stage">
         <video controls playsinline preload="metadata"></video>
-        <div class="slide"><img alt=""><img alt=""><div class="cap"></div><div class="prog"></div></div>
+        <div class="slide"><img alt=""><img alt=""><div class="cap"></div><div class="prog"></div>
+          <button class="nav prev" data-nav="-1" title="上一張 (←)">‹</button><button class="nav next" data-nav="1" title="下一張 (→)">›</button></div>
         <form class="cfg" hidden>
           <div class="cfg-head"><b>幻燈片設定</b><button type="button" data-act="cfg">✕</button></div>
           <label>每張顯示 <span><input type="number" data-c="interval" min="0.5" max="3600" step="0.5"> 秒</span></label>
@@ -724,6 +739,7 @@
     const pane = {
       el, video, url: '', name: '', path: '', file: null,
       kind: '', playing: true, done: false, dir: 1, errStreak: 0,
+      history: [],                  // 沒有幻燈片清單的窗格：播過的檔案，按 ⏮ 可以回去
       cfg: cleanCfg(cfg || cfgDefaults),
       list: null,
       sl: { box: slide, imgs: [...slide.querySelectorAll('img')], front: 0, cap: slide.querySelector('.cap'), prog: slide.querySelector('.prog') },
@@ -745,8 +761,12 @@
     // 事件
     el.addEventListener('pointerdown', () => setFocus(pane));
     video.addEventListener('dblclick', e => { e.preventDefault(); toggleMax(pane); });
-    slide.addEventListener('click', () => setPlaying(pane, !isPlaying(pane)));
-    slide.addEventListener('dblclick', e => { e.preventDefault(); toggleMax(pane); });
+    slide.addEventListener('click', e => {
+      const nav = e.target.closest('[data-nav]');
+      if (nav) { step(pane, +nav.dataset.nav); return; }
+      setPlaying(pane, !isPlaying(pane));
+    });
+    slide.addEventListener('dblclick', e => { e.preventDefault(); if (!e.target.closest('[data-nav]')) toggleMax(pane); });
     video.addEventListener('volumechange', () => {
       if (!video.muted && soloChk.checked) muteOthers(pane);
       updateBar(pane);
@@ -1058,12 +1078,34 @@
     if (!ok && pane.kind === 'image') pane.done = true;
   }
 
-  /** ⏮ ⏭：幻燈片在自己的清單裡切換；一般窗格的 ⏭ 換播待播清單的下一個 */
+  /** ⏮ ⏭：幻燈片在自己的清單裡切換；一般窗格 ⏭ 換播待播清單的下一個，⏮ 回到這個窗格上一個播過的檔案 */
   function step(pane, dir) {
     if (pane.list) {
       if (pane.done && dir > 0) { pane.done = false; pane.el.classList.remove('done'); pane.list.pos = -1; }
       advance(pane, dir);
     } else if (dir > 0) playNext(pane);
+    else playPrev(pane);
+  }
+
+  function playPrev(pane) {
+    const prev = pane.history.pop();
+    if (!prev) { toast('這個窗格沒有上一個'); return; }
+    // 循環模式時，上一個檔案已經被放回清單尾端：把它從那裡拿掉，避免重複
+    if (qRepeatChk.checked) {
+      for (let i = queue.length - 1; i >= 0; i--) if (queue[i].file === prev) { queue.splice(i, 1); break; }
+    }
+    // 目前這個放回待播清單最前面，按 ⏭ 就能再回來
+    if (pane.file) queue.unshift({ id: ++queueSeq, file: pane.file });
+    pane.dir = -1;
+    showFile(pane, prev);
+    renderQueue();
+  }
+
+  function remember(pane) {
+    if (!pane.list && pane.file) {
+      pane.history.push(pane.file);
+      if (pane.history.length > 100) pane.history.shift();
+    }
   }
 
   function saveLastShow(pane) {
@@ -1214,6 +1256,10 @@
     loop.title = pane.list ? '幻燈片播完從頭循環' : '循環播放這個影片';
     pane.el.querySelector('[data-act="max"]').classList.toggle('on', maximized === pane);
     pane.el.querySelector('[data-act="next"]').classList.toggle('dim', !pane.list && !queue.length);
+    const hasPrev = !!pane.list || pane.history.length > 0;
+    pane.el.querySelector('[data-act="prev"]').classList.toggle('dim', !hasPrev);
+    pane.el.querySelector('.nav.prev').disabled = !hasPrev;
+    pane.el.querySelector('.nav.next').disabled = !pane.list && !queue.length;
     pane.el.querySelector('.pane-bar [data-act="cfg"]').classList.toggle('on', !pane.el.querySelector('.cfg').hidden);
     pane.el.querySelector('[data-act="replace"]').title = pane.list ? '加入檔案到這個幻燈片' : '換一個檔案';
   }
@@ -1249,6 +1295,8 @@
       renderQueue();
       return false;
     }
+    remember(pane);
+    pane.dir = 1;
     showFile(pane, item.file);
     renderQueue();
     return true;
@@ -1264,6 +1312,7 @@
       relayout();
     } else {
       if (qRepeatChk.checked && pane.file) queue.push({ id: ++queueSeq, file: pane.file });
+      remember(pane);
       showFile(pane, item.file);
     }
     renderQueue();
@@ -1563,8 +1612,8 @@
         if (p.kind === 'image') step(p, 1);
         else v.currentTime = v.currentTime + (e.shiftKey ? 30 : 5);
         break;
-      case 'PageUp': if (p.list) { e.preventDefault(); step(p, -1); } break;
-      case 'PageDown': if (p.list) { e.preventDefault(); step(p, 1); } break;
+      case 'PageUp': e.preventDefault(); step(p, -1); break;
+      case 'PageDown': e.preventDefault(); step(p, 1); break;
       case '[': cycleSpeed(p, -1, false); break;
       case ']': cycleSpeed(p, 1, false); break;
       case 'm': case 'M': toggleMute(p); break;
